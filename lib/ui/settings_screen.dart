@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -556,13 +557,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           onChanged: (v) =>
               _emitExtras(_extras.copyWith(macCalendarsEnabled: v)),
         ),
-        SwitchListTile(
-          key: const Key('settings.deviceCalendars'),
-          title: const Text("Use this device's calendars (Android)"),
-          value: _settings.deviceCalendarsEnabled,
-          onChanged: (v) => _emitSettings(
-              _settings.copyWith(deviceCalendarsEnabled: v)),
-        ),
+        if (defaultTargetPlatform == TargetPlatform.android)
+          SwitchListTile(
+            key: const Key('settings.deviceCalendars'),
+            title: const Text("Use this device's calendars"),
+            value: _settings.deviceCalendarsEnabled,
+            onChanged: (v) => _emitSettings(
+                _settings.copyWith(deviceCalendarsEnabled: v)),
+          ),
         const Divider(),
         Text('System integration', style: theme.textTheme.titleMedium),
         SwitchListTile(

@@ -447,4 +447,29 @@ void main() {
     await tester.pump();
     expect(harness.diagnosticsCalls, 1);
   });
+
+  testWidgets('device calendars switch renders without the platform suffix',
+      (tester) async {
+    // flutter_test reports TargetPlatform.android by default.
+    SettingsHarness.useTallViewport(tester);
+    final harness = SettingsHarness(settings: AppSettings.defaults());
+    await harness.pump(tester);
+
+    expect(find.byKey(const Key('settings.deviceCalendars')), findsOneWidget);
+    expect(find.text("Use this device's calendars"), findsOneWidget);
+    expect(find.textContaining('(Android)'), findsNothing);
+  });
+
+  testWidgets(
+    'device calendars switch is hidden outside Android',
+    (tester) async {
+      SettingsHarness.useTallViewport(tester);
+      final harness = SettingsHarness(settings: AppSettings.defaults());
+      await harness.pump(tester);
+
+      expect(find.byKey(const Key('settings.deviceCalendars')), findsNothing);
+      expect(find.text("Use this device's calendars"), findsNothing);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 }
