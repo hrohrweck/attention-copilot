@@ -37,6 +37,10 @@ class AttentionCopilotApp extends ConsumerWidget {
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
       ),
+      // The desktop ringing host wraps the navigator: while an alert rings,
+      // the main window shows the acknowledgement-gated ringing view instead
+      // of the route content.
+      builder: (context, child) => DesktopRingingHost(child: child),
       home: const HomeRouter(),
       routes: {
         SettingsRoute.path: (_) => const SettingsRoute(),

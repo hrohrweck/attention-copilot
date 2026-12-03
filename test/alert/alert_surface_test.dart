@@ -3,6 +3,10 @@ import 'dart:async';
 import 'package:attention_copilot/alert/alert_operation_report.dart';
 import 'package:attention_copilot/alert/alert_surface.dart';
 import 'package:attention_copilot/domain/alert_policy.dart';
+import 'package:attention_copilot/domain/models/calendar_event.dart';
+import 'package:attention_copilot/domain/models/calendar_source_id.dart';
+import 'package:attention_copilot/domain/models/event_occurrence.dart';
+import 'package:attention_copilot/domain/models/meeting_join_info.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Recording fake of the low-level window/audio seam. [DesktopAlertSurface]
@@ -447,18 +451,28 @@ void main() {
       expect(driver.stopAudioCalls, 1);
     });
 
-    test('stop unlocks close and closes the windows', () async {
+    test('stop restores the window to normal and never closes it', () async {
       final driver = FakeAlertPlatformDriver();
       final surface = DesktopAlertSurface(driver: driver);
       surface.ring(trigger('a1'), actions: const [AcknowledgementAction.dismiss]);
       await flush();
       final window = driver.windows.single;
+      final opsBefore = driver.windowOps.length;
 
       surface.stop('a1');
       await flush();
 
-      expect(driver.opsFor(window), contains('preventClose:false'));
-      expect(driver.opsFor(window).last, 'close');
+      // The window is never closed to end an alert: the close lock is freed,
+      // always-on-top and fullscreen are dropped, and the window is re-shown
+      // and focused so the host (the agenda) is what the user sees.
+      expect(driver.opsFor(window), isNot(contains('close')));
+      expect(driver.windowOps.sublist(opsBefore), [
+        (window, 'preventClose:false'),
+        (window, 'top:false'),
+        (window, 'fullscreen:false'),
+        (window, 'show'),
+        (window, 'focus'),
+      ]);
     });
 
     test('stopping one of two ringing alarms restarts the other one', () async {
@@ -478,6 +492,116 @@ void main() {
       expect(driver.played.last, 'alarm');
       expect(surface.isRinging('a1'), isTrue);
       expect(surface.isRinging('a2'), isFalse);
+    });
+  });
+
+  group('DesktopAlertSurface host callbacks', () {
+    EventOccurrence occurrenceFor(String occurrenceId) => EventOccurrence(
+          id: occurrenceId,
+          event: const CalendarEvent(
+            id: 'evt-a1',
+            title: 'Design review',
+            joinInfo: MeetingJoinInfo(url: 'https://meet.example.com/review'),
+          ),
+          source: const CalendarSourceId(
+            id: 'fake:agenda',
+            displayName: 'Fake agenda',
+          ),
+          startUtc: DateTime.utc(2026, 9, 17, 10, 5),
+          endUtc: DateTime.utc(2026, 9, 17, 11, 0),
+        );
+
+    test('ring publishes the alarm built from the matching occurrence',
+        () async {
+      final driver = FakeAlertPlatformDriver();
+      final rungAlarms = <RingingAlarm>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        occurrences: () => [occurrenceFor('occ-a1')],
+        onRing: rungAlarms.add,
+      );
+
+      surface.ring(trigger('a1', accent: 'orange'), actions: const []);
+      await flush();
+
+      expect(rungAlarms, hasLength(1));
+      final alarm = rungAlarms.single;
+      expect(alarm.alarmId, 'a1');
+      expect(alarm.occurrenceId, 'occ-a1');
+      expect(alarm.title, 'Design review');
+      expect(alarm.startUtc, DateTime.utc(2026, 9, 17, 10, 5));
+      expect(alarm.accent, 'orange');
+      expect(alarm.joinInfo?.url, 'https://meet.example.com/review');
+    });
+
+    test('ring falls back to the generic title when no occurrence matches',
+        () async {
+      final driver = FakeAlertPlatformDriver();
+      final rungAlarms = <RingingAlarm>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        occurrences: () => const [],
+        onRing: rungAlarms.add,
+      );
+
+      final t = trigger('a1', accent: 'red');
+      surface.ring(t, actions: const []);
+      await flush();
+
+      expect(rungAlarms, hasLength(1));
+      final alarm = rungAlarms.single;
+      expect(alarm.alarmId, 'a1');
+      expect(alarm.title, 'Meeting alert');
+      expect(alarm.startUtc, t.instant);
+      expect(alarm.accent, 'red');
+      expect(alarm.joinInfo, isNull);
+    });
+
+    test('stop invokes onStop with the alarm id', () async {
+      final driver = FakeAlertPlatformDriver();
+      final stoppedIds = <String>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        onStop: stoppedIds.add,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+
+      surface.stop('a1');
+      await flush();
+
+      expect(stoppedIds, ['a1']);
+    });
+
+    test('a close request while ringing re-raises and never acknowledges',
+        () async {
+      final driver = FakeAlertPlatformDriver();
+      final stoppedIds = <String>[];
+      final handled = <String>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        onStop: stoppedIds.add,
+      );
+      surface.setOnAcknowledgement(handled.add);
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      final window = driver.windows.single;
+      final opsBefore = driver.windowOps.length;
+
+      driver.emitCloseRequest(window);
+      await flush();
+
+      // The window is re-raised (close prevention re-armed, shown, topmost,
+      // focused) and the alert keeps ringing: no acknowledgement, no stop.
+      expect(driver.windowOps.sublist(opsBefore), [
+        (window, 'preventClose:true'),
+        (window, 'show'),
+        (window, 'top:true'),
+        (window, 'focus'),
+      ]);
+      expect(handled, isEmpty);
+      expect(stoppedIds, isEmpty);
+      expect(surface.isRinging('a1'), isTrue);
     });
   });
 
@@ -752,7 +876,7 @@ void main() {
       expect(reporter.failures.single.message, contains('accent change failed'));
     });
 
-    test('stop reports each window cleanup failure exactly once', () async {
+    test('stop reports each window restore failure exactly once', () async {
       final driver = FakeAlertPlatformDriver();
       final reporter = LoggingAlertFailureReporter();
       final surface = DesktopAlertSurface(
@@ -762,7 +886,7 @@ void main() {
       surface.ring(trigger('a1'), actions: const []);
       await flush();
       driver.setPreventCloseError = StateError('prevent close reset failed');
-      driver.closeWindowError = StateError('window close failed');
+      driver.showWindowError = StateError('window show failed');
 
       surface.stop('a1');
       await flush();
@@ -774,7 +898,7 @@ void main() {
       }
       final messages = reporter.failures.map((failure) => failure.message).join();
       expect(messages, contains('prevent close reset failed'));
-      expect(messages, contains('window close failed'));
+      expect(messages, contains('window show failed'));
     });
 
     test('stop reports an audio stop failure exactly once', () async {

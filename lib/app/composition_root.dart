@@ -46,7 +46,6 @@ import '../diagnostics/diagnostics_view.dart' as diagnostics;
 import '../domain/alert_engine.dart';
 import '../domain/alert_policy.dart';
 import '../domain/models/event_occurrence.dart';
-import '../domain/models/meeting_join_info.dart';
 import '../presence/presence_factory.dart';
 import '../presence/presence_service.dart';
 import '../presence/presence_state.dart';
@@ -534,32 +533,13 @@ final alertSchedulerPortProvider = Provider<AlertSchedulerPort>((ref) {
   return ref.watch(desktopSchedulerPortProvider);
 });
 
-/// One alert currently ringing on Android, as presented by the
-/// `AlertActivity` full-screen surface.
-class RingingAlarm {
-  const RingingAlarm({
-    required this.alarmId,
-    required this.occurrenceId,
-    required this.startUtc,
-    required this.title,
-    required this.accent,
-    this.joinInfo,
-  });
-
-  final String alarmId;
-  final String occurrenceId;
-  final DateTime startUtc;
-  final String title;
-  final String accent;
-  final MeetingJoinInfo? joinInfo;
-}
-
-/// The alert currently ringing on Android (set by the engine surface when
-/// the engine fires, cleared when it stops).
+/// The alert currently ringing, shown by the platform's ringing surface (the
+/// desktop main window or the Android `AlertActivity`). Set by the engine
+/// surface when the engine fires, cleared when it stops.
 final ringingAlarmProvider =
     NotifierProvider<RingingAlarmNotifier, RingingAlarm?>(RingingAlarmNotifier.new);
 
-/// Holds the currently ringing Android alert.
+/// Holds the currently ringing alert.
 class RingingAlarmNotifier extends Notifier<RingingAlarm?> {
   @override
   RingingAlarm? build() => null;
@@ -578,7 +558,8 @@ class RingingAlarmNotifier extends Notifier<RingingAlarm?> {
 /// The engine's user-facing surface for the current platform:
 ///
 ///  * desktop: the always-on-top, acknowledgement-gated [DesktopAlertSurface]
-///    over `window_manager` + `audioplayers`;
+///    over `window_manager` + `audioplayers`, recording the ringing alert for
+///    the main-window ringing host;
 ///  * Android: the notification-driven surface that starts the ringing
 ///    keep-alive service and records the ringing alert for `AlertActivity`.
 final alertSurfaceProvider = Provider<AlertSurfacePort>((ref) {
@@ -593,7 +574,14 @@ final alertSurfaceProvider = Provider<AlertSurfacePort>((ref) {
           ref.read(ringingAlarmProvider.notifier).clearIf(alarmId),
     );
   }
-  return DesktopAlertSurface(driver: WindowManagerAudioDriver());
+  return DesktopAlertSurface(
+    driver: WindowManagerAudioDriver(),
+    occurrences: () => ref.read(agendaStateProvider).value?.occurrences ??
+        const <EventOccurrence>[],
+    onRing: (alarm) => ref.read(ringingAlarmProvider.notifier).set(alarm),
+    onStop: (alarmId) =>
+        ref.read(ringingAlarmProvider.notifier).clearIf(alarmId),
+  );
 });
 
 /// Android engine surface: `ring` starts the foreground keep-alive service
@@ -1654,6 +1642,44 @@ class DiagnosticsRoute extends ConsumerWidget {
             unawaited(Clipboard.setData(ClipboardData(text: report))),
         now: ref.watch(clockProvider)(),
       ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop ringing host (main window)
+// ---------------------------------------------------------------------------
+
+/// The desktop ringing host: while an alert rings, the single managed window
+/// shows the acknowledgement-gated [RingingAlertView] instead of the
+/// navigator content.
+///
+/// The window flags (always-on-top, fullscreen, close lock) are applied and
+/// restored by [DesktopAlertSurface]; this widget only decides what the
+/// window renders. Acknowledgement goes to the engine — the only path that
+/// ends an alert — whose `stop` clears [ringingAlarmProvider], unmounting
+/// the view and revealing the agenda again.
+class DesktopRingingHost extends ConsumerWidget {
+  const DesktopRingingHost({super.key, required this.child});
+
+  /// The normal navigator content, shown while nothing is ringing.
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final alarm = ref.watch(ringingAlarmProvider);
+    if (!appIsDesktop || alarm == null) {
+      return child ?? const SizedBox.shrink();
+    }
+    return RingingAlertView(
+      title: alarm.title,
+      startUtc: alarm.startUtc,
+      nowUtc: ref.watch(clockProvider)(),
+      joinInfo: alarm.joinInfo,
+      accent: alarm.accent,
+      onAcknowledgement: (action) {
+        ref.read(alertEngineProvider).value?.acknowledge(alarm.alarmId);
+      },
     );
   }
 }

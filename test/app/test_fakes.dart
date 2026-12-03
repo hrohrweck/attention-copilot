@@ -19,6 +19,7 @@ import 'package:attention_copilot/domain/models/calendar_source_id.dart';
 import 'package:attention_copilot/domain/models/event_occurrence.dart';
 import 'package:attention_copilot/presence/presence_service.dart';
 import 'package:attention_copilot/ui/onboarding_wizard.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' show Ref;
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/timezone.dart' as tz;
@@ -157,7 +158,7 @@ class NoopBootstrapper extends AppBootstrapper {
 /// Everything the smoke test overrides, plus handles for asserting on the
 /// wiring after the boot.
 class SmokeHarness {
-  SmokeHarness({required this.anySourceConfigured}) {
+  SmokeHarness({required this.anySourceConfigured, this.surfaceOverride}) {
     final registry = CalendarSourceRegistry();
     if (anySourceConfigured) {
       registry.register(FakeAgendaSource(), enabled: true);
@@ -182,7 +183,7 @@ class SmokeHarness {
       ),
       presenceServiceProvider.overrideWithValue(presence),
       alertSchedulerPortProvider.overrideWithValue(scheduler),
-      alertSurfaceProvider.overrideWithValue(surface),
+      alertSurfaceProvider.overrideWith(surfaceOverride ?? (ref) => surface),
       alertPersistencePortProvider.overrideWithValue(persistence),
       androidResilienceProvider.overrideWith((ref) async => null),
       bootstrapperProvider.overrideWith(NoopBootstrapper.new),
@@ -194,6 +195,11 @@ class SmokeHarness {
   /// Whether the fake registry has an enabled source (agenda path) or not
   /// (onboarding path).
   final bool anySourceConfigured;
+
+  /// Replaces the default [FakeAlertSurface] with a custom surface factory —
+  /// e.g. a real [DesktopAlertSurface] over a fake driver — so a test can
+  /// drive the real ring/stop wiring end to end.
+  final AlertSurfacePort Function(Ref ref)? surfaceOverride;
 
   final MemorySettingsStore settingsStore = MemorySettingsStore();
   final MemoryAgendaCache agendaCache = MemoryAgendaCache();
