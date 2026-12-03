@@ -550,13 +550,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         Text('Calendar sources', style: theme.textTheme.titleMedium),
         _buildGoogleSection(),
         _buildIcsSection(),
-        SwitchListTile(
-          key: const Key('settings.macCalendars'),
-          title: const Text('Use macOS calendar integration'),
-          value: _extras.macCalendarsEnabled,
-          onChanged: (v) =>
-              _emitExtras(_extras.copyWith(macCalendarsEnabled: v)),
-        ),
+        if (defaultTargetPlatform == TargetPlatform.macOS)
+          SwitchListTile(
+            key: const Key('settings.macCalendars'),
+            title: const Text('Use macOS calendar integration'),
+            value: _extras.macCalendarsEnabled,
+            onChanged: (v) =>
+                _emitExtras(_extras.copyWith(macCalendarsEnabled: v)),
+          ),
         if (defaultTargetPlatform == TargetPlatform.android)
           SwitchListTile(
             key: const Key('settings.deviceCalendars'),

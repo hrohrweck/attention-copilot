@@ -152,6 +152,23 @@ class SettingsExtrasNotifier extends Notifier<SettingsExtras> {
   void update(SettingsExtras next) => state = next;
 }
 
+/// Stable registry id of the macOS EventKit source.
+const String eventKitSourceId = 'eventkit';
+
+/// The last native EventKit permission posture, or `null` when access is
+/// granted, the native status is unknown, or EventKit is absent. Reading this
+/// provider probes authorization passively; it never displays a prompt.
+final eventKitPermissionPostureProvider =
+    FutureProvider<SourcePermissionPosture?>((ref) async {
+  final registry = await ref.watch(registryProvider.future);
+  final source = registry.lookup(eventKitSourceId);
+  if (source is! EventKitSource) {
+    return null;
+  }
+  await source.checkAuthorization();
+  return source.permissionPosture;
+});
+
 // ---------------------------------------------------------------------------
 // Calendar sources
 // ---------------------------------------------------------------------------
@@ -1083,9 +1100,74 @@ final onboardingControllerProvider =
     NotifierProvider<OnboardingController, void>(OnboardingController.new);
 
 /// Executes the wizard and settings connect flows.
-class OnboardingController extends Notifier<void> {
+class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
   @override
-  void build() {}
+  void build() {
+    WidgetsBinding.instance.addObserver(this);
+    ref.onDispose(() => WidgetsBinding.instance.removeObserver(this));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && appIsMacOS) {
+      unawaited(refreshEventKitPermission());
+    }
+  }
+
+  /// Enables EventKit only after macOS confirms full calendar access. Every
+  /// other result, including an unchanged `notDetermined` on macOS < 14,
+  /// leaves the source disabled and refreshes the reactive posture.
+  Future<bool> enableMacCalendars() async {
+    var granted = false;
+    try {
+      final registry = await ref.read(registryProvider.future);
+      final source = registry.lookup(eventKitSourceId);
+      if (source is EventKitSource) {
+        granted = await source.checkAuthorization() ==
+                EventKitAuthorization.granted ||
+            await source.requestFullAccess();
+      }
+    } catch (error) {
+      debugPrint('macOS calendar permission request failed: $error');
+    }
+
+    final extras = ref.read(settingsExtrasProvider);
+    ref
+        .read(settingsExtrasProvider.notifier)
+        .update(extras.copyWith(macCalendarsEnabled: granted));
+    ref.read(registryRevisionProvider.notifier).bump();
+    return granted;
+  }
+
+  /// Re-probes EventKit after returning from System Settings. A changed
+  /// posture rebuilds the registry; a fresh grant also enables the source.
+  Future<void> refreshEventKitPermission() async {
+    try {
+      final registry = await ref.read(registryProvider.future);
+      final source = registry.lookup(eventKitSourceId);
+      if (source is! EventKitSource) {
+        return;
+      }
+      final previousPosture = ref.read(eventKitPermissionPostureProvider).value ??
+          source.permissionPosture;
+      final authorization = await source.checkAuthorization();
+      final nextPosture = source.permissionPosture;
+      final granted = authorization == EventKitAuthorization.granted;
+      final enabled = ref.read(settingsExtrasProvider).macCalendarsEnabled;
+      if (previousPosture == nextPosture && granted == enabled) {
+        return;
+      }
+      if (granted != enabled) {
+        final extras = ref.read(settingsExtrasProvider);
+        ref
+            .read(settingsExtrasProvider.notifier)
+            .update(extras.copyWith(macCalendarsEnabled: granted));
+      }
+      ref.read(registryRevisionProvider.notifier).bump();
+    } catch (error) {
+      debugPrint('macOS calendar permission refresh failed: $error');
+    }
+  }
 
   /// Stores the Google client id and runs the interactive OAuth flow
   /// (desktop only — on Android, Google calendars arrive via
@@ -1127,11 +1209,13 @@ class OnboardingController extends Notifier<void> {
   /// start).
   Future<void> requestPermission(String sourceId) async {
     try {
+      if (sourceId == eventKitSourceId) {
+        await enableMacCalendars();
+        return;
+      }
       final registry = await ref.read(registryProvider.future);
       final source = registry.lookup(sourceId);
-      if (source is EventKitSource) {
-        await source.requestFullAccess();
-      } else if (source is CalendarContractSource) {
+      if (source is CalendarContractSource) {
         await source.requestPermission();
       }
     } catch (error) {
@@ -1403,6 +1487,10 @@ class SettingsRoute extends ConsumerWidget {
           ),
           extras: extras,
           onExtrasChanged: (next) {
+            if (next.macCalendarsEnabled && !extras.macCalendarsEnabled) {
+              unawaited(_enableMacCalendars(context, ref, onboarding));
+              return;
+            }
             ref.read(settingsExtrasProvider.notifier).update(next);
             unawaited(_applyExtras(ref, next));
           },
@@ -1439,6 +1527,66 @@ class SettingsRoute extends ConsumerWidget {
         );
         break;
     }
+  }
+
+  /// Enables the macOS calendar source request-first. Every non-grant leaves
+  /// the switch off and shows a SnackBar; a denial adds an "Open Settings"
+  /// action that opens the Calendars privacy pane.
+  Future<void> _enableMacCalendars(
+    BuildContext context,
+    WidgetRef ref,
+    OnboardingController onboarding,
+  ) async {
+    final granted = await onboarding.enableMacCalendars();
+    if (granted || !context.mounted) {
+      return;
+    }
+
+    SourcePermissionPosture? posture;
+    try {
+      posture = await ref.read(eventKitPermissionPostureProvider.future);
+    } catch (error) {
+      debugPrint('macOS calendar posture refresh failed: $error');
+    }
+    if (!context.mounted) {
+      return;
+    }
+
+    final message = switch (posture) {
+      SourcePermissionPosture.denied =>
+          'Calendar access is denied. Allow it in System Settings.',
+      SourcePermissionPosture.restricted =>
+          'Calendar access is restricted by macOS.',
+      SourcePermissionPosture.writeOnly => 'Calendar read access is required.',
+      SourcePermissionPosture.notDetermined =>
+          'Calendar access was not granted.',
+      SourcePermissionPosture.unsupported =>
+          'The macOS full-access prompt is unavailable on this system.',
+      null => 'Calendar access could not be enabled.',
+    };
+    final canOpenSettings = switch (posture) {
+      SourcePermissionPosture.denied ||
+      SourcePermissionPosture.restricted ||
+      SourcePermissionPosture.writeOnly =>
+        true,
+      SourcePermissionPosture.notDetermined ||
+      SourcePermissionPosture.unsupported ||
+      null =>
+        false,
+    };
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        action: canOpenSettings
+            ? SnackBarAction(
+                label: 'Open Settings',
+                onPressed: () => unawaited(
+                  onboarding.openSystemSettings(eventKitSourceId),
+                ),
+              )
+            : null,
+      ),
+    );
   }
 
   /// Applies the tray/autostart extras to the OS after a settings change.

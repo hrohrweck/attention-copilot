@@ -195,13 +195,6 @@ void main() {
     expect(
       tester
           .widget<SwitchListTile>(
-              find.byKey(const Key('settings.macCalendars')))
-          .value,
-      isTrue,
-    );
-    expect(
-      tester
-          .widget<SwitchListTile>(
               find.byKey(const Key('settings.deviceCalendars')))
           .value,
       isTrue,
@@ -472,4 +465,51 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
+
+  testWidgets(
+    'macOS calendars switch renders and reports changes on macOS',
+    (tester) async {
+      SettingsHarness.useTallViewport(tester);
+      final harness = SettingsHarness(
+        settings: AppSettings.defaults(),
+        extras: const SettingsExtras(macCalendarsEnabled: true),
+      );
+      await harness.pump(tester);
+
+      final row = find.byKey(const Key('settings.macCalendars'));
+      expect(row, findsOneWidget);
+      expect(tester.widget<SwitchListTile>(row).value, isTrue);
+      expect(find.byKey(const Key('settings.deviceCalendars')), findsNothing);
+
+      await tester.tap(row);
+      await tester.pump();
+      expect(harness.extras.macCalendarsEnabled, isFalse);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  for (final platform in [
+    TargetPlatform.linux,
+    TargetPlatform.windows,
+    TargetPlatform.android,
+  ]) {
+    testWidgets(
+      'macOS calendars switch is hidden on $platform',
+      (tester) async {
+        SettingsHarness.useTallViewport(tester);
+        final harness = SettingsHarness(settings: AppSettings.defaults());
+        await harness.pump(tester);
+
+        expect(find.byKey(const Key('settings.macCalendars')), findsNothing);
+        expect(find.text('Use macOS calendar integration'), findsNothing);
+        if (platform == TargetPlatform.android) {
+          expect(
+            find.byKey(const Key('settings.deviceCalendars')),
+            findsOneWidget,
+          );
+        }
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+  }
 }
