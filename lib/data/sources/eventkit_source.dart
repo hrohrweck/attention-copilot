@@ -3,10 +3,9 @@
 ///
 /// Permission model: both a declined grant and a never-answered prompt surface
 /// as `permission-denied` (the orchestrator records
-/// `SourceStatusKind.permissionDenied`, never a generic error), and are told
-/// apart through [checkAuthorization] (`.denied` vs `.notDetermined`) and the
-/// thrown exception message (`permission-denied:` vs `needs-permission:`), so
-/// the UI can choose between "open settings" and "connect".
+/// `SourceStatusKind.permissionDenied`, never a generic error). The typed
+/// [SourcePermissionPosture] tells the postures apart so the UI can choose
+/// between "open settings" and "connect" without inspecting diagnostics.
 ///
 /// Conference heuristic: the native plugin transmits `conferenceUrl` (from the
 /// EventKit `URL` property, else the first recognised meeting-provider link in
@@ -143,6 +142,19 @@ class EventKitSource extends CalendarSource {
     }
   }
 
+  @override
+  SourcePermissionPosture? get permissionPosture =>
+      switch (EventKitAuthorization.fromNative(_lastAuthorizationStatus)) {
+        EventKitAuthorization.notDetermined =>
+          SourcePermissionPosture.notDetermined,
+        EventKitAuthorization.denied => SourcePermissionPosture.denied,
+        EventKitAuthorization.restricted => SourcePermissionPosture.restricted,
+        EventKitAuthorization.writeOnly => SourcePermissionPosture.writeOnly,
+        EventKitAuthorization.unsupported =>
+          SourcePermissionPosture.unsupported,
+        EventKitAuthorization.granted || EventKitAuthorization.unknown => null,
+      };
+
   /// Stream of native `EKEventStoreChanged` pushes (the single value
   /// `"changed"`). Subscribe to trigger an out-of-band refresh; the plugin
   /// only observes the store while this stream is listened to.
@@ -199,18 +211,27 @@ class EventKitSource extends CalendarSource {
         // request flow, not a retry.
         throw const SourcePermissionDeniedException(
           'needs-permission: calendar access has not been requested yet',
+          SourcePermissionPosture.notDetermined,
         );
-      case EventKitAuthorization.denied || EventKitAuthorization.restricted:
+      case EventKitAuthorization.denied:
         throw const SourcePermissionDeniedException(
           'permission-denied: calendar access was declined',
+          SourcePermissionPosture.denied,
+        );
+      case EventKitAuthorization.restricted:
+        throw const SourcePermissionDeniedException(
+          'permission-denied: calendar access was declined',
+          SourcePermissionPosture.restricted,
         );
       case EventKitAuthorization.writeOnly:
         throw const SourcePermissionDeniedException(
           'permission-denied: only write access was granted',
+          SourcePermissionPosture.writeOnly,
         );
       case EventKitAuthorization.unsupported:
         throw const SourcePermissionDeniedException(
           'permission-denied: the full-access prompt requires macOS 14+',
+          SourcePermissionPosture.unsupported,
         );
       case EventKitAuthorization.unknown:
         throw StateError('eventkit reported an unknown authorization posture');
@@ -237,6 +258,7 @@ class EventKitSource extends CalendarSource {
         throw SourcePermissionDeniedException(
           'permission-denied: '
           '${error.message ?? 'calendar access was declined'}',
+          permissionPosture,
         );
       }
       rethrow;

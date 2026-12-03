@@ -159,7 +159,19 @@ void main() {
       final source = EventKitSource();
       expect(await source.requestFullAccess(), isFalse);
       expect(source.permissionState, SourcePermissionState.denied);
+      expect(source.permissionPosture, SourcePermissionPosture.denied);
     });
+
+    test(
+      'requestFullAccess keeps an unanswered prompt notDetermined',
+      () async {
+        stubAuthorization('notDetermined');
+        final source = EventKitSource();
+        expect(await source.requestFullAccess(), isFalse);
+        expect(source.permissionState, SourcePermissionState.granted);
+        expect(source.permissionPosture, SourcePermissionPosture.notDetermined);
+      },
+    );
 
     test('openSystemSettings invokes the native method', () async {
       final calls = <String>[];
@@ -269,6 +281,7 @@ void main() {
 
         expect(snapshot.occurrences, isEmpty);
         expect(snapshot.nextCursor, isNull);
+        expect(source.permissionPosture, isNull);
       },
     );
 
@@ -295,12 +308,13 @@ void main() {
           source.fetch(null),
           throwsA(
             isA<SourcePermissionDeniedException>().having(
-              (error) => error.toString(),
-              'message',
-              contains('needs-permission'),
+              (error) => error.posture,
+              'posture',
+              SourcePermissionPosture.notDetermined,
             ),
           ),
         );
+        expect(source.permissionPosture, SourcePermissionPosture.notDetermined);
         // The list call is never attempted before the grant exists.
         expect(listCalls, isEmpty);
       },
@@ -314,13 +328,36 @@ void main() {
         source.fetch(null),
         throwsA(
           isA<SourcePermissionDeniedException>().having(
-            (error) => error.toString(),
-            'message',
-            contains('permission-denied'),
+            (error) => error.posture,
+            'posture',
+            SourcePermissionPosture.denied,
           ),
         ),
       );
+      expect(source.permissionPosture, SourcePermissionPosture.denied);
     });
+
+    for (final (nativeStatus, posture) in [
+      ('restricted', SourcePermissionPosture.restricted),
+      ('writeOnly', SourcePermissionPosture.writeOnly),
+    ]) {
+      test('fetch preserves the $nativeStatus permission posture', () async {
+        stubAuthorization(nativeStatus);
+        final source = EventKitSource();
+
+        await expectLater(
+          source.fetch(null),
+          throwsA(
+            isA<SourcePermissionDeniedException>().having(
+              (error) => error.posture,
+              'posture',
+              posture,
+            ),
+          ),
+        );
+        expect(source.permissionPosture, posture);
+      });
+    }
 
     test('reports permission-denied when the native list call hits a '
         'revoked grant', () async {
@@ -341,12 +378,13 @@ void main() {
         source.fetch(null),
         throwsA(
           isA<SourcePermissionDeniedException>().having(
-            (error) => error.toString(),
-            'message',
-            contains('permission-denied'),
+            (error) => error.posture,
+            'posture',
+            SourcePermissionPosture.denied,
           ),
         ),
       );
+      expect(source.permissionPosture, SourcePermissionPosture.denied);
     });
   });
 

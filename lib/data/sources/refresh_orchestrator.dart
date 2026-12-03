@@ -221,7 +221,10 @@ class RefreshOrchestrator {
     if (source.permissionState == SourcePermissionState.denied) {
       // Surfaced distinctly, never fetched, never backed off: only the user
       // can fix a denied permission in system settings.
-      _statuses[source.id] = const SourceStatus.permissionDenied();
+      _statuses[source.id] = SourceStatus.permissionDenied(
+        null,
+        source.permissionPosture,
+      );
       return const _SourceOutcome.skipped();
     }
     final retryAt = _retryAllowedAt[source.id];
@@ -241,8 +244,11 @@ class RefreshOrchestrator {
       _retryAllowedAt.remove(source.id);
       _statuses[source.id] = const SourceStatus.idle();
       return _SourceOutcome.success(snapshot.occurrences);
-    } on SourcePermissionDeniedException {
-      _statuses[source.id] = const SourceStatus.permissionDenied();
+    } on SourcePermissionDeniedException catch (error) {
+      _statuses[source.id] = SourceStatus.permissionDenied(
+        error.message,
+        error.posture ?? source.permissionPosture,
+      );
       return const _SourceOutcome.skipped();
     } catch (error) {
       final failures = _consecutiveFailures[source.id] ?? 0;
