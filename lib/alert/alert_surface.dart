@@ -17,6 +17,7 @@ library;
 
 import 'dart:async';
 
+import 'package:attention_copilot/alert/alert_operation_report.dart';
 import 'package:attention_copilot/domain/alert_engine.dart';
 import 'package:attention_copilot/domain/alert_policy.dart';
 
@@ -159,7 +160,8 @@ class DesktopAlertSurface implements AlertSurface {
     this.alertOnAllDisplays,
     this.volumeStep = 0.1,
     this.accentLadder = const ['amber', 'orange', 'red'],
-  }) {
+    AlertFailureReporter? failureReporter,
+  }) : failureReporter = failureReporter ?? LoggingAlertFailureReporter() {
     _closeSub = driver.windowCloseRequested.listen(_onWindowCloseRequested);
     _audioCompleteSub = driver.audioCycleCompleted.listen((_) {
       _onAudioCycleCompleted();
@@ -167,6 +169,9 @@ class DesktopAlertSurface implements AlertSurface {
   }
 
   final AlertPlatformDriver driver;
+
+  /// Receives one typed report for each failed asynchronous operation.
+  final AlertFailureReporter failureReporter;
 
   /// Whether to open an alert window on every attached display. Null (the
   /// default) means ON when 2+ displays exist — a single window on the
@@ -210,8 +215,20 @@ class DesktopAlertSurface implements AlertSurface {
     _triggerByAlarm[alarmId] = trigger;
     _volumeByAlarm[alarmId] = profile.volume;
     _accentByAlarm[alarmId] = profile.accent;
-    unawaited(_openWindows(alarmId, profile: profile));
-    unawaited(_startAudio(alarmId));
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.windowUnavailable,
+        () => _openWindows(alarmId, profile: profile),
+      ),
+    );
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.audioUnavailable,
+        () => _startAudio(alarmId),
+      ),
+    );
   }
 
   @override
@@ -223,25 +240,61 @@ class DesktopAlertSurface implements AlertSurface {
       case EscalationAction.repeatAudioCycle:
         // Restart the cycle from the top at the current (possibly escalated)
         // volume. The repeat cadence is the engine's `repeatEvery`.
-        unawaited(_startAudio(alarmId));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => _startAudio(alarmId),
+          ),
+        );
       case EscalationAction.raiseVolume:
         final current = _volumeByAlarm[alarmId] ?? 0.0;
         final next = current + volumeStep > 1.0 ? 1.0 : current + volumeStep;
         _volumeByAlarm[alarmId] = next;
-        unawaited(driver.setAudioVolume(next));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => driver.setAudioVolume(next),
+          ),
+        );
       case EscalationAction.reRaiseWindow:
-        unawaited(_reRaise(alarmId));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.windowUnavailable,
+            () => _reRaise(alarmId),
+          ),
+        );
       case EscalationAction.changeAccent:
         final current = _accentByAlarm[alarmId] ?? accentLadder.first;
         final next = _nextAccent(current);
         _accentByAlarm[alarmId] = next;
-        unawaited(_setAccent(alarmId, next));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.windowUnavailable,
+            () => _setAccent(alarmId, next),
+          ),
+        );
       case EscalationAction.holdWindowAndRemind:
         // Hold: re-assert the window and make sure the audio channel is
         // alive. The periodic reminder cadence is the engine re-sending
         // this step at `repeatEvery`.
-        unawaited(_reRaise(alarmId));
-        unawaited(_ensureAudio(alarmId));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.windowUnavailable,
+            () => _reRaise(alarmId),
+          ),
+        );
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => _ensureAudio(alarmId),
+          ),
+        );
     }
   }
 
@@ -253,15 +306,40 @@ class DesktopAlertSurface implements AlertSurface {
         _windowsByAlarm.remove(alarmId) ?? const <AlertWindowHandle>[];
     // Free the close lock first: only an acknowledged alert may close.
     for (final window in windows) {
-      unawaited(driver.setPreventClose(window, false));
-      unawaited(driver.closeWindow(window));
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.windowUnavailable,
+          () => driver.setPreventClose(window, false),
+        ),
+      );
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.windowUnavailable,
+          () => driver.closeWindow(window),
+        ),
+      );
     }
     if (alarmId == _audioAlarmId) {
       _audioAlarmId = null;
-      unawaited(driver.stopAudio());
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.audioUnavailable,
+          driver.stopAudio,
+        ),
+      );
       if (_ringing.isNotEmpty) {
         // Another alert is still ringing: its cycle takes the channel.
-        unawaited(_startAudio(_ringing.first));
+        final nextAlarmId = _ringing.first;
+        unawaited(
+          _guard(
+            nextAlarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => _startAudio(nextAlarmId),
+          ),
+        );
       }
     }
   }
@@ -320,6 +398,25 @@ class DesktopAlertSurface implements AlertSurface {
   // ---------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------
+
+  /// Runs one fire-and-forget operation and reports its failure exactly once.
+  Future<void> _guard(
+    String alarmId,
+    AlarmFailureReason reason,
+    Future<void> Function() operation,
+  ) async {
+    try {
+      await operation();
+    } catch (error) {
+      failureReporter.report(
+        AlertOperationFailure(
+          reason: reason,
+          alarmId: alarmId,
+          message: error.toString(),
+        ),
+      );
+    }
+  }
 
   Future<void> _openWindows(
     String alarmId, {
@@ -401,14 +498,23 @@ class DesktopAlertSurface implements AlertSurface {
   }
 
   void _onWindowCloseRequested(AlertWindowHandle window) {
-    unawaited(_reRaiseAfterCloseAttempt(window));
+    final alarmId = _ownerOf(window);
+    if (alarmId == null || !_ringing.contains(alarmId)) return;
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.windowUnavailable,
+        () => _reRaiseAfterCloseAttempt(window, alarmId),
+      ),
+    );
   }
 
   /// The acknowledgement gate: a close attempt on a ringing alert re-arms
   /// close prevention, re-raises the window and keeps the audio going.
-  Future<void> _reRaiseAfterCloseAttempt(AlertWindowHandle window) async {
-    final owner = _ownerOf(window);
-    if (owner == null || !_ringing.contains(owner)) return;
+  Future<void> _reRaiseAfterCloseAttempt(
+    AlertWindowHandle window,
+    String owner,
+  ) async {
     _closeAttemptsByAlarm[owner] = (_closeAttemptsByAlarm[owner] ?? 0) + 1;
     await driver.setPreventClose(window, true);
     await driver.showWindow(window);
@@ -423,7 +529,13 @@ class DesktopAlertSurface implements AlertSurface {
     if (alarmId == null || !_ringing.contains(alarmId)) return;
     final t = _triggerByAlarm[alarmId];
     if (t == null || !t.lead.profile.loopAudio) return;
-    unawaited(_startAudio(alarmId));
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.audioUnavailable,
+        () => _startAudio(alarmId),
+      ),
+    );
   }
 }
 
