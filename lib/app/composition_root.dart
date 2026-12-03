@@ -27,6 +27,7 @@ import 'package:timezone/data/latest.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 import 'package:window_manager/window_manager.dart';
 
+import '../alert/alert_operation_report.dart';
 import '../alert/alert_platform_driver.dart';
 import '../alert/alert_surface.dart';
 import '../alert/android_alert_scheduler.dart';
@@ -555,6 +556,14 @@ class RingingAlarmNotifier extends Notifier<RingingAlarm?> {
   }
 }
 
+/// The app-wide alert failure reporter: the alert surface reports
+/// asynchronous window/audio failures here, and the root
+/// [AlertFailureSnackBarListener] surfaces them as SnackBars. A singleton so
+/// the surface and the listener share one instance.
+final alertFailureReporterProvider = Provider<LoggingAlertFailureReporter>(
+  (ref) => LoggingAlertFailureReporter(),
+);
+
 /// The engine's user-facing surface for the current platform:
 ///
 ///  * desktop: the always-on-top, acknowledgement-gated [DesktopAlertSurface]
@@ -581,6 +590,7 @@ final alertSurfaceProvider = Provider<AlertSurfacePort>((ref) {
     onRing: (alarm) => ref.read(ringingAlarmProvider.notifier).set(alarm),
     onStop: (alarmId) =>
         ref.read(ringingAlarmProvider.notifier).clearIf(alarmId),
+    failureReporter: ref.watch(alertFailureReporterProvider),
   );
 });
 
@@ -805,6 +815,12 @@ class HeartbeatNotifier extends Notifier<void> {
 final navigatorKeyProvider =
     Provider<GlobalKey<NavigatorState>>((ref) => GlobalKey<NavigatorState>());
 
+/// The root `GlobalKey<ScaffoldMessengerState>`, so non-widget callers (the
+/// tray, the failure listener) can show SnackBars without a [BuildContext].
+final scaffoldMessengerKeyProvider = Provider<GlobalKey<ScaffoldMessengerState>>(
+  (ref) => GlobalKey<ScaffoldMessengerState>(),
+);
+
 /// The real tray backend on desktop, null everywhere else.
 final trayPlatformProvider =
     Provider<TrayPlatform?>((ref) => appIsDesktop ? TrayManagerTrayPlatform() : null);
@@ -823,8 +839,7 @@ final trayControllerProvider = Provider<TrayController?>((ref) {
         await windowManager.show();
         await windowManager.focus();
       },
-      onTestAlert: () =>
-          ref.read(testAlertControllerProvider.notifier).fire(),
+      onTestAlert: () => ref.read(testAlertRunnerProvider)(),
       onOpenSettings: () async {
         final navigator = ref.read(navigatorKeyProvider).currentState;
         if (navigator != null) {
@@ -996,38 +1011,104 @@ final openUrlProvider =
 final testAlertControllerProvider =
     NotifierProvider<TestAlertController, void>(TestAlertController.new);
 
-/// Fires a real end-to-end test alert through the engine: a synthetic
-/// occurrence starting a few seconds from now is planned with a zero lead
-/// time and fired on the next tick, so the real surface rings and only
-/// explicit acknowledgement stops it. A later agenda re-plan retires the
-/// synthetic occurrence unless it is still ringing.
+/// The result of one [TestAlertController.fire] attempt: the alert either
+/// rang or the caller gets the exact reason it did not — never silence.
+sealed class TestAlertOutcome {
+  const TestAlertOutcome();
+}
+
+/// The surface accepted the ring; the test alert is now ringing.
+final class TestAlertFired extends TestAlertOutcome {
+  const TestAlertFired();
+}
+
+/// The test alert could not start; [reason] is shown to the user.
+final class TestAlertFailure extends TestAlertOutcome {
+  const TestAlertFailure(this.reason);
+
+  /// Why the alert could not start (e.g. another alert is already ringing,
+  /// or the surface rejected the ring).
+  final String reason;
+}
+
+/// Rings the test alert INSTANTLY through the real alert surface: no delay,
+/// no engine planning, no presence deferral, and nothing an agenda re-plan
+/// can retire. The engine never sees the trigger, so its pending set,
+/// persistence and heartbeat stay untouched; acknowledgement stops it at the
+/// surface (see [acknowledgeRingingAlarmProvider]).
 class TestAlertController extends Notifier<void> {
+  /// The reserved alarm/occurrence id of the test alert. It can never
+  /// collide with a real alarm id (`<occurrenceId>#lead<seconds>`), which is
+  /// how the acknowledgement routing recognises it.
+  static const String testAlertAlarmId = 'test-alert';
+
   @override
   void build() {}
 
-  /// Fires the test alert.
-  Future<void> fire() async {
-    final engine = await ref.read(alertEngineProvider.future);
-    final policy = ref.read(alertPolicyProvider);
-    final clock = ref.read(clockProvider);
-    final now = clock();
-    final start = now.add(const Duration(seconds: 5));
-    final agenda = ref.read(agendaStateProvider).value?.occurrences ??
-        const <EventOccurrence>[];
-    engine.plan(
-      [
-        for (final occurrence in agenda) _AlertOccurrenceAdapter(occurrence),
-        _TestAlertOccurrence(
-          start: start,
-          end: start.add(const Duration(minutes: 30)),
-        ),
-      ],
-      policy,
-      now,
+  /// Fires the test alert. Returns [TestAlertFired] once the surface
+  /// accepted the ring synchronously, or [TestAlertFailure] with the reason
+  /// it could not ring.
+  Future<TestAlertOutcome> fire() async {
+    if (ref.read(ringingAlarmProvider) != null) {
+      return const TestAlertFailure('an alert is already ringing');
+    }
+    final trigger = AlertTrigger(
+      alarmId: testAlertAlarmId,
+      occurrenceId: testAlertAlarmId,
+      instant: ref.read(clockProvider)(),
+      lead: const AlertLeadTime(Duration.zero, _urgentProfile),
     );
-    engine.onTick(now.add(const Duration(seconds: 6)));
+    try {
+      ref.read(alertSurfaceProvider).ring(trigger, actions: const []);
+    } catch (error) {
+      return TestAlertFailure('$error');
+    }
+    return const TestAlertFired();
   }
 }
+
+/// The ONE test-alert entry point every surface (Settings button, tray menu,
+/// onboarding wizard) shares: fires the alert and reports the outcome on the
+/// root [ScaffoldMessenger], so every attempt either rings or tells the user
+/// exactly why not. Works without a [BuildContext] (the tray path) because
+/// the messenger is reached through [scaffoldMessengerKeyProvider].
+Future<void> runTestAlertWithFeedback(Ref ref) async {
+  final outcome = await ref.read(testAlertControllerProvider.notifier).fire();
+  final messenger = ref.read(scaffoldMessengerKeyProvider).currentState;
+  switch (outcome) {
+    case TestAlertFired():
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text('Test alert is ringing - acknowledge to stop'),
+        ),
+      );
+    case TestAlertFailure(:final reason):
+      messenger?.showSnackBar(
+        SnackBar(content: Text('Could not start Test Alert: $reason')),
+      );
+  }
+}
+
+/// The shared test-alert entry point as a provider, so call sites holding a
+/// [WidgetRef] (Settings, the wizard) reach the exact same code path as the
+/// tray.
+final testAlertRunnerProvider = Provider<Future<void> Function()>(
+  (ref) => () => runTestAlertWithFeedback(ref),
+);
+
+/// Routes acknowledgement of the currently ringing alert to the only path
+/// that can end it: the test alert never entered the engine, so it stops at
+/// the surface directly; every real alert goes through the engine, the only
+/// path that ends a meeting alert.
+final acknowledgeRingingAlarmProvider = Provider<void Function(String alarmId)>(
+  (ref) => (alarmId) {
+    if (alarmId == TestAlertController.testAlertAlarmId) {
+      ref.read(alertSurfaceProvider).stop(alarmId);
+      return;
+    }
+    ref.read(alertEngineProvider).value?.acknowledge(alarmId);
+  },
+);
 
 /// Adapter from the data-model occurrence to the engine's minimal view.
 class _AlertOccurrenceAdapter implements AlertOccurrence {
@@ -1049,33 +1130,6 @@ class _AlertOccurrenceAdapter implements AlertOccurrence {
 
   @override
   bool get hasJoinAction => occurrence.joinInfo != null;
-}
-
-/// The synthetic occurrence behind the test alert.
-class _TestAlertOccurrence implements AlertOccurrence {
-  const _TestAlertOccurrence({required this.start, required this.end});
-
-  final DateTime start;
-  final DateTime end;
-
-  static const List<AlertLeadTime> _leadTimes = [
-    AlertLeadTime(Duration.zero, _urgentProfile),
-  ];
-
-  @override
-  String get id => 'test-alert';
-
-  @override
-  DateTime get startUtc => start;
-
-  @override
-  DateTime get endUtc => end;
-
-  @override
-  List<AlertLeadTime>? get leadTimesOverride => _leadTimes;
-
-  @override
-  bool get hasJoinAction => false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,9 +1286,6 @@ class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
   Future<void> finish() async {
     ref.read(registryRevisionProvider.notifier).bump();
   }
-
-  /// Sends the end-to-end test alert.
-  Future<void> testAlert() => ref.read(testAlertControllerProvider.notifier).fire();
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,7 +1478,7 @@ class HomeRouter extends ConsumerWidget {
   Widget _buildWizard(WidgetRef ref, List<WizardCalendarSource> sources) {
     return OnboardingWizard(
       sources: sources,
-      onTestAlert: () => ref.read(onboardingControllerProvider.notifier).testAlert(),
+      onTestAlert: () => ref.read(testAlertRunnerProvider)(),
       onFinish: () => ref.read(onboardingControllerProvider.notifier).finish(),
       onConnectGoogle: (clientId) => unawaited(
         ref.read(onboardingControllerProvider.notifier).connectGoogle(clientId),
@@ -1482,8 +1533,7 @@ class SettingsRoute extends ConsumerWidget {
             ref.read(settingsExtrasProvider.notifier).update(next);
             unawaited(_applyExtras(ref, next));
           },
-          onTestAlert: () =>
-              unawaited(ref.read(testAlertControllerProvider.notifier).fire()),
+          onTestAlert: () => unawaited(ref.read(testAlertRunnerProvider)()),
           onPreviewAudio: (sourceId) =>
               unawaited(_previewAudio(context, sourceId)),
           onGoogleConnect: (clientId) =>
@@ -1647,6 +1697,67 @@ class DiagnosticsRoute extends ConsumerWidget {
 }
 
 // ---------------------------------------------------------------------------
+// Alert failure listener
+// ---------------------------------------------------------------------------
+
+/// Surfaces asynchronous alert failures (window/audio) as SnackBars on the
+/// root messenger, so a failure after the ring never stays silent. Mounted
+/// once at the app root; shows each reported failure exactly once.
+class AlertFailureSnackBarListener extends ConsumerStatefulWidget {
+  const AlertFailureSnackBarListener({super.key, required this.child});
+
+  /// The app content.
+  final Widget child;
+
+  @override
+  ConsumerState<AlertFailureSnackBarListener> createState() =>
+      _AlertFailureSnackBarListenerState();
+}
+
+class _AlertFailureSnackBarListenerState
+    extends ConsumerState<AlertFailureSnackBarListener> {
+  LoggingAlertFailureReporter? _reporter;
+  int _shownCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _reporter = ref.read(alertFailureReporterProvider);
+    _reporter!.addListener(_showNewFailures);
+  }
+
+  @override
+  void dispose() {
+    _reporter?.removeListener(_showNewFailures);
+    super.dispose();
+  }
+
+  void _showNewFailures() {
+    final failures = _reporter!.failures;
+    if (failures.length <= _shownCount) {
+      return;
+    }
+    final newFailures = failures.sublist(_shownCount);
+    _shownCount = failures.length;
+    final messenger = ref.read(scaffoldMessengerKeyProvider).currentState;
+    if (messenger == null) {
+      return;
+    }
+    for (final failure in newFailures) {
+      messenger.showSnackBar(
+        SnackBar(
+          content:
+              Text('Alert failed: ${failure.message ?? failure.reason.name}'),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+// ---------------------------------------------------------------------------
 // Desktop ringing host (main window)
 // ---------------------------------------------------------------------------
 
@@ -1671,15 +1782,22 @@ class DesktopRingingHost extends ConsumerWidget {
     if (!appIsDesktop || alarm == null) {
       return child ?? const SizedBox.shrink();
     }
-    return RingingAlertView(
-      title: alarm.title,
-      startUtc: alarm.startUtc,
-      nowUtc: ref.watch(clockProvider)(),
-      joinInfo: alarm.joinInfo,
-      accent: alarm.accent,
-      onAcknowledgement: (action) {
-        ref.read(alertEngineProvider).value?.acknowledge(alarm.alarmId);
-      },
+    // The Scaffold keeps a root-messenger scaffold registered while the
+    // ringing view replaces the navigator content, so the test-alert
+    // confirmation and asynchronous failure SnackBars still have somewhere
+    // to show. It is transparent: the view paints its own surface.
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: RingingAlertView(
+        title: alarm.title,
+        startUtc: alarm.startUtc,
+        nowUtc: ref.watch(clockProvider)(),
+        joinInfo: alarm.joinInfo,
+        accent: alarm.accent,
+        onAcknowledgement: (action) {
+          ref.read(acknowledgeRingingAlarmProvider)(alarm.alarmId);
+        },
+      ),
     );
   }
 }
@@ -1714,10 +1832,7 @@ class RingingAlertActivityRoot extends ConsumerWidget {
               joinInfo: alarm.joinInfo,
               accent: alarm.accent,
               onAcknowledgement: (action) {
-                ref
-                    .watch(alertEngineProvider)
-                    .value
-                    ?.acknowledge(alarm.alarmId);
+                ref.read(acknowledgeRingingAlarmProvider)(alarm.alarmId);
               },
             ),
     );

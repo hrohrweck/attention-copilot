@@ -33,8 +33,11 @@ abstract interface class AlertFailureReporter {
   void report(AlertOperationFailure failure);
 }
 
-/// Logs each failure and retains it for diagnostics and tests.
-final class LoggingAlertFailureReporter implements AlertFailureReporter {
+/// Logs each failure, retains it for diagnostics and tests, and notifies
+/// listeners so the UI can surface it (a [ChangeNotifier] because the root
+/// failure listener lives outside the provider graph's rebuild cycle).
+final class LoggingAlertFailureReporter extends ChangeNotifier
+    implements AlertFailureReporter {
   final List<AlertOperationFailure> _failures = [];
 
   /// All reported failures, in reporting order.
@@ -47,5 +50,6 @@ final class LoggingAlertFailureReporter implements AlertFailureReporter {
       'Alert operation failed: alarm=${failure.alarmId}, '
       'reason=${failure.reason.name}, message=${failure.message ?? 'none'}',
     );
+    notifyListeners();
   }
 }
