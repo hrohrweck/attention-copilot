@@ -130,26 +130,47 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     return result.settings;
   }
 
-  /// Persists [next] and publishes it to the UI.
+  /// Persists [next] and publishes it to the UI. Extras have their own write
+  /// path below, so an ordinary settings save always keeps the latest extras.
   Future<void> save(AppSettings next) async {
+    final current = state.requireValue;
+    final persisted = next.copyWith(extras: current.extras);
+    await ref.read(settingsStoreProvider).save(persisted);
+    state = AsyncData(persisted);
+  }
+
+  /// Persists extras through the same document and write path as settings.
+  /// The ICS URL is excluded here as well as in [SettingsExtras.toJson], so a
+  /// secret never enters either the settings state or plaintext storage.
+  Future<void> saveExtras(SettingsExtras extras) async {
+    final current = state.requireValue;
+    final next = current.copyWith(extras: extras.copyWith(icsUrl: null));
     await ref.read(settingsStoreProvider).save(next);
     state = AsyncData(next);
   }
 }
 
-/// The presentation-layer settings ([SettingsExtras]) that are not part of
-/// the persisted document yet.
-final settingsExtrasProvider = NotifierProvider<SettingsExtrasNotifier,
-    SettingsExtras>(SettingsExtrasNotifier.new);
+/// The persisted presentation-layer settings ([SettingsExtras]).
+final settingsExtrasProvider =
+    AsyncNotifierProvider<SettingsExtrasNotifier, SettingsExtras>(
+        SettingsExtrasNotifier.new);
 
-/// Holds the live [SettingsExtras]; persisted wiring lands with the extras
-/// store todo.
-class SettingsExtrasNotifier extends Notifier<SettingsExtras> {
+/// Loads [SettingsExtras] from the settings document and writes every change
+/// back through [SettingsNotifier]. Callers can await [save] when they need
+/// the durable value, while the UI still publishes the new state immediately.
+class SettingsExtrasNotifier extends AsyncNotifier<SettingsExtras> {
   @override
-  SettingsExtras build() => SettingsExtras.defaults;
+  Future<SettingsExtras> build() async {
+    final settings = await ref.read(settingsProvider.future);
+    final icsUrl = await ref.read(secretStoreProvider).readIcsBearerUrl();
+    return settings.extras.copyWith(icsUrl: icsUrl);
+  }
 
-  /// Publishes [next] to the UI; callers apply the side effects.
-  void update(SettingsExtras next) => state = next;
+  /// Publishes [next] immediately, then completes once it is persisted.
+  Future<void> save(SettingsExtras next) async {
+    state = AsyncData(next);
+    await ref.read(settingsProvider.notifier).saveExtras(next);
+  }
 }
 
 /// Stable registry id of the macOS EventKit source.
@@ -200,7 +221,7 @@ class RegistryRevisionNotifier extends Notifier<int> {
 final registryProvider = FutureProvider<CalendarSourceRegistry>((ref) async {
   ref.watch(registryRevisionProvider);
   final settings = await ref.watch(settingsProvider.future);
-  final extras = ref.watch(settingsExtrasProvider);
+  final extras = await ref.watch(settingsExtrasProvider.future);
   final secrets = ref.watch(secretStoreProvider);
   final clock = ref.watch(clockProvider);
 
@@ -401,7 +422,8 @@ AlertLeadTime _leadTimeForMinutes(int minutes) => minutes >= 5
 /// and the snooze switch from [AppSettings.snoozeEnabled].
 final alertPolicyProvider = Provider<AlertPolicy>((ref) {
   final settings = ref.watch(settingsProvider).value ?? AppSettings.defaults();
-  final extras = ref.watch(settingsExtrasProvider);
+  final extras =
+      ref.watch(settingsExtrasProvider).value ?? SettingsExtras.defaults;
   final repeatEvery = Duration(seconds: extras.repeatIntervalSeconds);
   final holdAfter = Duration(minutes: extras.maxAlertDurationMinutes);
   return AlertPolicy(
@@ -903,13 +925,17 @@ class AppBootstrapper extends Notifier<void> {
   Future<void> _startDeferral() async {
     final coordinator = await ref.read(deferralCoordinatorProvider.future);
     final extrasSub = ref.listen(settingsExtrasProvider, (previous, next) {
+      final extras = next.value;
+      if (extras == null) {
+        return;
+      }
       coordinator.quietWhenAwayThreshold =
-          Duration(minutes: next.quietWhenAwayMinutes);
-      coordinator.alertEvenWhileLockedOrAway = next.alertWhileLockedOrAway;
-      unawaited(_applySystemIntegration(next));
+          Duration(minutes: extras.quietWhenAwayMinutes);
+      coordinator.alertEvenWhileLockedOrAway = extras.alertWhileLockedOrAway;
+      unawaited(_applySystemIntegration(extras));
     });
     ref.onDispose(extrasSub.close);
-    final extras = ref.read(settingsExtrasProvider);
+    final extras = await ref.read(settingsExtrasProvider.future);
     coordinator.quietWhenAwayThreshold =
         Duration(minutes: extras.quietWhenAwayMinutes);
     coordinator.alertEvenWhileLockedOrAway = extras.alertWhileLockedOrAway;
@@ -940,7 +966,7 @@ class AppBootstrapper extends Notifier<void> {
     await windowManager.waitUntilReadyToShow();
     await windowManager.show();
 
-    final extras = ref.read(settingsExtrasProvider);
+    final extras = await ref.read(settingsExtrasProvider.future);
     await _applySystemIntegration(extras);
   }
 
@@ -1173,10 +1199,10 @@ class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
       debugPrint('macOS calendar permission request failed: $error');
     }
 
-    final extras = ref.read(settingsExtrasProvider);
-    ref
+    final extras = await ref.read(settingsExtrasProvider.future);
+    await ref
         .read(settingsExtrasProvider.notifier)
-        .update(extras.copyWith(macCalendarsEnabled: granted));
+        .save(extras.copyWith(macCalendarsEnabled: granted));
     ref.read(registryRevisionProvider.notifier).bump();
     return granted;
   }
@@ -1195,15 +1221,16 @@ class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
       final authorization = await source.checkAuthorization();
       final nextPosture = source.permissionPosture;
       final granted = authorization == EventKitAuthorization.granted;
-      final enabled = ref.read(settingsExtrasProvider).macCalendarsEnabled;
+      final enabled =
+          (await ref.read(settingsExtrasProvider.future)).macCalendarsEnabled;
       if (previousPosture == nextPosture && granted == enabled) {
         return;
       }
       if (granted != enabled) {
-        final extras = ref.read(settingsExtrasProvider);
-        ref
+        final extras = await ref.read(settingsExtrasProvider.future);
+        await ref
             .read(settingsExtrasProvider.notifier)
-            .update(extras.copyWith(macCalendarsEnabled: granted));
+            .save(extras.copyWith(macCalendarsEnabled: granted));
       }
       ref.read(registryRevisionProvider.notifier).bump();
     } catch (error) {
@@ -1240,10 +1267,10 @@ class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
   /// and re-registers the source.
   Future<void> addIcsUrl(String url) async {
     await ref.read(secretStoreProvider).saveIcsBearerUrl(url);
-    final extras = ref.read(settingsExtrasProvider);
-    ref
+    final extras = await ref.read(settingsExtrasProvider.future);
+    await ref
         .read(settingsExtrasProvider.notifier)
-        .update(extras.copyWith(icsUrl: url));
+        .save(extras.copyWith(icsUrl: url));
     ref.read(registryRevisionProvider.notifier).bump();
   }
 
@@ -1539,30 +1566,38 @@ class SettingsRoute extends ConsumerWidget {
       body: settings.when(
         loading: () => const Center(child: CircularProgressIndicator()),
         error: (error, _) => Center(child: Text('Failed to load settings: $error')),
-        data: (value) => SettingsScreen(
-          settings: value,
-          onSettingsChanged: (next) => unawaited(
-            ref.read(settingsProvider.notifier).save(next),
-          ),
-          extras: extras,
-          onExtrasChanged: (next) {
-            if (next.macCalendarsEnabled && !extras.macCalendarsEnabled) {
-              unawaited(_enableMacCalendars(context, ref, onboarding));
-              return;
-            }
-            ref.read(settingsExtrasProvider.notifier).update(next);
-            unawaited(_applyExtras(ref, next));
-          },
-          onTestAlert: () => unawaited(ref.read(testAlertRunnerProvider)()),
-          onPreviewAudio: (sourceId) =>
-              unawaited(_previewAudio(context, sourceId)),
-          onGoogleConnect: (clientId) =>
-              unawaited(onboarding.connectGoogle(clientId)),
-          onGoogleDisconnect: () => unawaited(_disconnectGoogle(ref)),
-          onIcsConnect: (url) => unawaited(onboarding.addIcsUrl(url)),
-          onIcsDisconnect: () => unawaited(_disconnectIcs(ref)),
-          onOpenDiagnostics: () => unawaited(
-            Navigator.of(context).pushNamed(DiagnosticsRoute.path),
+        data: (value) => extras.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (error, _) =>
+              Center(child: Text('Failed to load settings: $error')),
+          data: (currentExtras) => SettingsScreen(
+            settings: value,
+            onSettingsChanged: (next) => unawaited(
+              ref.read(settingsProvider.notifier).save(next),
+            ),
+            extras: currentExtras,
+            onExtrasChanged: (next) {
+              if (next.macCalendarsEnabled &&
+                  !currentExtras.macCalendarsEnabled) {
+                unawaited(_enableMacCalendars(context, ref, onboarding));
+                return;
+              }
+              unawaited(
+                ref.read(settingsExtrasProvider.notifier).save(next),
+              );
+              unawaited(_applyExtras(ref, next));
+            },
+            onTestAlert: () => unawaited(ref.read(testAlertRunnerProvider)()),
+            onPreviewAudio: (sourceId) =>
+                unawaited(_previewAudio(context, sourceId)),
+            onGoogleConnect: (clientId) =>
+                unawaited(onboarding.connectGoogle(clientId)),
+            onGoogleDisconnect: () => unawaited(_disconnectGoogle(ref)),
+            onIcsConnect: (url) => unawaited(onboarding.addIcsUrl(url)),
+            onIcsDisconnect: () => unawaited(_disconnectIcs(ref)),
+            onOpenDiagnostics: () => unawaited(
+              Navigator.of(context).pushNamed(DiagnosticsRoute.path),
+            ),
           ),
         ),
       ),

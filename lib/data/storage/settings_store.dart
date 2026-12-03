@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'settings_extras.dart';
+
 /// A migration takes the raw settings document and returns the next version
 /// of it. Migrations are keyed by the schema version they produce: the
 /// migration registered for version N upgrades a document from N-1 to N.
@@ -29,6 +31,7 @@ class AppSettings {
     this.deviceCalendarsEnabled = false,
     this.enabledDeviceCalendarIds,
     this.unknown = const {},
+    this.extras = SettingsExtras.defaults,
   });
 
   /// Alert lead times in minutes, ascending, earliest last.
@@ -59,6 +62,9 @@ class AppSettings {
   /// version when freshly created).
   final int schemaVersion;
 
+  /// Non-secret presentation settings persisted in the same document.
+  final SettingsExtras extras;
+
   factory AppSettings.defaults() => const AppSettings(
         schemaVersion: currentSchemaVersion,
         alertLeadMinutes: defaultAlertLeadMinutes,
@@ -85,6 +91,10 @@ class AppSettings {
           : false,
       enabledDeviceCalendarIds: _readIntList(json['enabledDeviceCalendarIds']),
       unknown: _unknownKeys(json),
+      extras: json['extras'] is Map
+          ? SettingsExtras.fromJson(
+              (json['extras'] as Map).cast<String, dynamic>())
+          : SettingsExtras.defaults,
     );
   }
 
@@ -98,6 +108,7 @@ class AppSettings {
       'deviceCalendarsEnabled': deviceCalendarsEnabled,
       if (enabledDeviceCalendarIds != null)
         'enabledDeviceCalendarIds': enabledDeviceCalendarIds,
+      'extras': extras.toJson(),
     };
   }
 
@@ -109,6 +120,7 @@ class AppSettings {
     String? googleClientId,
     bool? deviceCalendarsEnabled,
     List<int>? enabledDeviceCalendarIds,
+    SettingsExtras? extras,
   }) {
     return AppSettings(
       schemaVersion: schemaVersion,
@@ -120,6 +132,7 @@ class AppSettings {
       enabledDeviceCalendarIds:
           enabledDeviceCalendarIds ?? this.enabledDeviceCalendarIds,
       unknown: unknown,
+      extras: extras ?? this.extras,
     );
   }
 
@@ -137,6 +150,7 @@ class AppSettings {
       'googleClientId',
       'deviceCalendarsEnabled',
       'enabledDeviceCalendarIds',
+      'extras',
     };
     return {
       for (final entry in json.entries)
@@ -188,8 +202,11 @@ class SettingsStore {
     if (decoded is! Map<String, dynamic>) {
       return SettingsLoadResult(AppSettings.defaults(), 'corrupt-settings');
     }
-    return SettingsLoadResult(
-        AppSettings.fromJson(_applyMigrations(decoded)), null);
+    final migrated = _applyMigrations(decoded);
+    if (migrated['extras'] != null && migrated['extras'] is! Map) {
+      return SettingsLoadResult(AppSettings.defaults(), 'corrupt-settings');
+    }
+    return SettingsLoadResult(AppSettings.fromJson(migrated), null);
   }
 
   Map<String, dynamic> _applyMigrations(Map<String, dynamic> json) {

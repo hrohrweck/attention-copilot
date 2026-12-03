@@ -2,6 +2,8 @@ import 'package:attention_copilot/app/composition_root.dart';
 import 'package:attention_copilot/data/sources/eventkit_source.dart';
 import 'package:attention_copilot/data/sources/source.dart';
 import 'package:attention_copilot/data/storage/secret_store.dart';
+import 'package:attention_copilot/data/storage/settings_extras.dart';
+import 'package:attention_copilot/data/storage/settings_store.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -16,9 +18,24 @@ void main() {
   const methodChannel = MethodChannel(kEventKitMethodChannel);
 
   late ProviderContainer container;
+  late MemorySettingsStore settingsStore;
   late String authorizationStatus;
   late String requestResult;
   late List<String> nativeCalls;
+
+  ProviderContainer createContainer() => ProviderContainer(
+        overrides: [
+          settingsStoreProvider.overrideWithValue(settingsStore),
+          secretStoreProvider.overrideWithValue(
+            SecretStore(backend: MemorySecretBackend()),
+          ),
+        ],
+      );
+
+  void restart() {
+    container.dispose();
+    container = createContainer();
+  }
 
   setUp(() {
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
@@ -26,14 +43,8 @@ void main() {
     requestResult = 'notDetermined';
     nativeCalls = <String>[];
 
-    container = ProviderContainer(
-      overrides: [
-        settingsStoreProvider.overrideWithValue(MemorySettingsStore()),
-        secretStoreProvider.overrideWithValue(
-          SecretStore(backend: MemorySecretBackend()),
-        ),
-      ],
-    );
+    settingsStore = MemorySettingsStore();
+    container = createContainer();
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(methodChannel, (call) async {
@@ -71,7 +82,8 @@ void main() {
 
       expect(nativeCalls, ['authorizationStatus', 'requestFullAccess']);
       expect(
-        container.read(settingsExtrasProvider).macCalendarsEnabled,
+        (await container.read(settingsExtrasProvider.future))
+          .macCalendarsEnabled,
         isTrue,
       );
       expect(container.read(registryRevisionProvider), 1);
@@ -80,18 +92,64 @@ void main() {
     },
   );
 
+  test('a granted calendar source stays enabled and authorized after restart',
+      () async {
+    requestResult = 'fullAccess';
+    final controller = container.read(onboardingControllerProvider.notifier);
+    expect(await controller.enableMacCalendars(), isTrue);
+
+    restart();
+
+    expect(
+      (await container.read(settingsExtrasProvider.future))
+          .macCalendarsEnabled,
+      isTrue,
+    );
+    final registry = await container.read(registryProvider.future);
+    expect(registry.isEnabled('eventkit'), isTrue);
+    expect(
+      await container.read(eventKitPermissionPostureProvider.future),
+      isNull,
+    );
+  });
+
   test('denial reverts the toggle and exposes the denied posture', () async {
     requestResult = 'denied';
     final controller = container.read(onboardingControllerProvider.notifier);
 
     expect(await controller.enableMacCalendars(), isFalse);
 
-    expect(container.read(settingsExtrasProvider).macCalendarsEnabled, isFalse);
+    expect(
+      (await container.read(settingsExtrasProvider.future))
+          .macCalendarsEnabled,
+      isFalse,
+    );
     expect(container.read(registryRevisionProvider), 1);
     expect(
       await container.read(eventKitPermissionPostureProvider.future),
       SourcePermissionPosture.denied,
     );
+  });
+
+  test('a denied attempt persists disabled over a previous enabled value',
+      () async {
+    settingsStore = MemorySettingsStore(AppSettings.defaults().copyWith(
+      extras: const SettingsExtras(macCalendarsEnabled: true),
+    ));
+    restart();
+    requestResult = 'denied';
+    final controller = container.read(onboardingControllerProvider.notifier);
+
+    expect(await controller.enableMacCalendars(), isFalse);
+    restart();
+
+    expect(
+      (await container.read(settingsExtrasProvider.future))
+          .macCalendarsEnabled,
+      isFalse,
+    );
+    final registry = await container.read(registryProvider.future);
+    expect(registry.isEnabled('eventkit'), isFalse);
   });
 
   test('an unchanged notDetermined result remains a non-grant', () async {
@@ -100,7 +158,11 @@ void main() {
 
     expect(await controller.enableMacCalendars(), isFalse);
 
-    expect(container.read(settingsExtrasProvider).macCalendarsEnabled, isFalse);
+    expect(
+      (await container.read(settingsExtrasProvider.future))
+          .macCalendarsEnabled,
+      isFalse,
+    );
     expect(container.read(registryRevisionProvider), 1);
     expect(
       await container.read(eventKitPermissionPostureProvider.future),
@@ -132,7 +194,8 @@ void main() {
       await controller.refreshEventKitPermission();
 
       expect(
-        container.read(settingsExtrasProvider).macCalendarsEnabled,
+        (await container.read(settingsExtrasProvider.future))
+          .macCalendarsEnabled,
         isTrue,
       );
       final registry = await container.read(registryProvider.future);

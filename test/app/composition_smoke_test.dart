@@ -35,6 +35,48 @@ void main() {
     tzdata.initializeTimeZones();
   });
 
+  test('settings extras load, save and reload through the provider graph',
+      () async {
+    final harness = SmokeHarness(anySourceConfigured: false);
+    await harness.settingsStore.save(harness.settingsStore.current.copyWith(
+      extras: const SettingsExtras(
+        repeatIntervalSeconds: 60,
+        volumeRampEnabled: false,
+        maxAlertDurationMinutes: 10,
+        quietWhenAwayMinutes: 2,
+        alertWhileLockedOrAway: true,
+        audioSourceId: 'chime',
+        residentEnabled: true,
+        autostartEnabled: true,
+      ),
+    ));
+    var container = ProviderContainer(overrides: harness.overrides);
+    addTearDown(() => container.dispose());
+
+    final restored = await container.read(settingsExtrasProvider.future);
+    expect(restored.repeatIntervalSeconds, 60);
+    expect(restored.volumeRampEnabled, isFalse);
+    expect(restored.maxAlertDurationMinutes, 10);
+    expect(restored.quietWhenAwayMinutes, 2);
+    expect(restored.alertWhileLockedOrAway, isTrue);
+    expect(restored.audioSourceId, 'chime');
+    expect(restored.residentEnabled, isTrue);
+    expect(restored.autostartEnabled, isTrue);
+
+    await container
+        .read(settingsExtrasProvider.notifier)
+        .save(restored.copyWith(audioSourceId: 'alarm', trayEnabled: false));
+    expect(harness.settingsStore.current.extras.audioSourceId, 'alarm');
+    expect(harness.settingsStore.current.extras.trayEnabled, isFalse);
+
+    container.dispose();
+    container = ProviderContainer(overrides: harness.overrides);
+    final restarted = await container.read(settingsExtrasProvider.future);
+    expect(restarted.audioSourceId, 'alarm');
+    expect(restarted.trayEnabled, isFalse);
+    expect(restarted.repeatIntervalSeconds, 60);
+  });
+
   testWidgets(
     'boots to the agenda when a source is configured, plans the engine and '
     'navigates Settings -> Diagnostics',
