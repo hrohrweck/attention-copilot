@@ -8,6 +8,7 @@ import 'dart:io';
 
 import 'package:attention_copilot/alert/alert_surface.dart';
 import 'package:attention_copilot/app/composition_root.dart';
+import 'package:attention_copilot/app/notifications/notification_gateway.dart';
 import 'package:attention_copilot/data/sources/registry.dart';
 import 'package:attention_copilot/data/sources/source.dart';
 import 'package:attention_copilot/data/storage/agenda_cache.dart';
@@ -155,6 +156,55 @@ class NoopBootstrapper extends AppBootstrapper {
   void build() {}
 }
 
+/// Recording [NotificationGateway]: pure memory, no plugin or native channel.
+class FakeNotificationGateway implements NotificationGateway {
+  /// The posture [checkPermission] reports.
+  NotificationPermission posture = NotificationPermission.notDetermined;
+
+  /// Overrides the outcome [requestPermission] returns; when null the
+  /// outcome is derived from [posture].
+  NotificationRequestOutcome? requestOutcome;
+
+  int checkCalls = 0;
+  int requestCalls = 0;
+  int openSettingsCalls = 0;
+
+  /// Every banner the gateway was asked to show, in order.
+  final List<({String title, String body})> shown = [];
+
+  @override
+  Future<NotificationPermission> checkPermission() async {
+    checkCalls++;
+    return posture;
+  }
+
+  @override
+  Future<NotificationRequestOutcome> requestPermission() async {
+    requestCalls++;
+    final outcome = requestOutcome;
+    if (outcome != null) {
+      return outcome;
+    }
+    return switch (posture) {
+      NotificationPermission.granted => const NotificationPermissionGranted(),
+      _ => const NotificationPermissionDenied(),
+    };
+  }
+
+  @override
+  Future<void> showTestNotification({
+    required String title,
+    required String body,
+  }) async {
+    shown.add((title: title, body: body));
+  }
+
+  @override
+  Future<void> openSettings() async {
+    openSettingsCalls++;
+  }
+}
+
 /// Everything the smoke test overrides, plus handles for asserting on the
 /// wiring after the boot.
 class SmokeHarness {
@@ -189,6 +239,7 @@ class SmokeHarness {
       bootstrapperProvider.overrideWith(NoopBootstrapper.new),
       heartbeatEnabledProvider.overrideWithValue(false),
       openUrlProvider.overrideWithValue(openedUrls.add),
+      notificationGatewayProvider.overrideWithValue(notificationGateway),
     ];
   }
 
@@ -207,6 +258,7 @@ class SmokeHarness {
   final RecordingSchedulerPort scheduler = RecordingSchedulerPort();
   final FakeAlertSurface surface = FakeAlertSurface();
   final FakePresenceService presence = FakePresenceService();
+  final FakeNotificationGateway notificationGateway = FakeNotificationGateway();
   final List<String> openedUrls = [];
 
   /// The provider overrides built from the fakes above.

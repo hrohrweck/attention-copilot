@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../app/notifications/notification_gateway.dart';
 import '../data/storage/settings_extras.dart';
 import '../data/storage/settings_store.dart';
 
@@ -27,6 +28,9 @@ class SettingsScreen extends StatefulWidget {
     this.onIcsConnect,
     this.onIcsDisconnect,
     this.onOpenDiagnostics,
+    this.notificationPermission,
+    this.onRequestNotifications,
+    this.onOpenNotificationSettings,
   });
 
   /// The persisted settings to render.
@@ -63,6 +67,17 @@ class SettingsScreen extends StatefulWidget {
 
   /// Invoked when the user opens the diagnostics section.
   final VoidCallback? onOpenDiagnostics;
+
+  /// The live notification permission posture, rendered by the macOS-only
+  /// notification row. Null while the posture is still being probed.
+  final NotificationPermission? notificationPermission;
+
+  /// Invoked when the user taps "Enable Notifications" (the deferred,
+  /// in-context permission request).
+  final VoidCallback? onRequestNotifications;
+
+  /// Invoked when the user taps "Open Settings" on the notification row.
+  final VoidCallback? onOpenNotificationSettings;
 
   /// Validates a complete lead-time list. Canonical order is longest lead
   /// time first, earliest alert last (the persisted default is `[10, 1]`):
@@ -453,6 +468,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onChanged: (v) =>
                 _emitExtras(_extras.copyWith(macCalendarsEnabled: v)),
           ),
+        if (defaultTargetPlatform == TargetPlatform.macOS)
+          _buildNotificationsTile(),
         if (defaultTargetPlatform == TargetPlatform.android)
           SwitchListTile(
             key: const Key('settings.deviceCalendars'),
@@ -548,6 +565,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: const Text('Restore defaults'),
         ),
       ],
+    );
+  }
+
+  /// The macOS notification row: "Enable Notifications" while the OS prompt
+  /// was never shown, "Open Settings" once denied, a plain "Enabled" state
+  /// after a grant. The actions only report the tap; the permission flow and
+  /// its denial SnackBar live in the route, mirroring the calendar flow.
+  Widget _buildNotificationsTile() {
+    final permission = widget.notificationPermission;
+    final String subtitle;
+    final Widget? action;
+    switch (permission) {
+      case NotificationPermission.notDetermined:
+        subtitle = 'Not enabled';
+        action = TextButton(
+          key: const Key('settings.enableNotifications'),
+          onPressed: widget.onRequestNotifications,
+          child: const Text('Enable Notifications'),
+        );
+      case NotificationPermission.denied:
+        subtitle = 'Denied';
+        action = TextButton(
+          key: const Key('settings.openNotificationSettings'),
+          onPressed: widget.onOpenNotificationSettings,
+          child: const Text('Open Settings'),
+        );
+      case NotificationPermission.granted:
+        subtitle = 'Enabled';
+        action = null;
+      case NotificationPermission.unknown || null:
+        subtitle = 'Checking notification permission…';
+        action = null;
+    }
+    return ListTile(
+      key: const Key('settings.notifications'),
+      leading: const Icon(Icons.notifications_outlined),
+      title: const Text('Notifications'),
+      subtitle: Text(subtitle),
+      trailing: action,
     );
   }
 

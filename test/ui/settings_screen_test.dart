@@ -1,3 +1,4 @@
+import 'package:attention_copilot/app/notifications/notification_gateway.dart';
 import 'package:attention_copilot/data/storage/settings_store.dart';
 import 'package:attention_copilot/ui/settings_screen.dart';
 import 'package:flutter/material.dart';
@@ -11,10 +12,12 @@ class SettingsHarness {
   SettingsHarness({
     required this.settings,
     this.extras = SettingsExtras.defaults,
+    this.notificationPermission,
   });
 
   AppSettings settings;
   SettingsExtras extras;
+  NotificationPermission? notificationPermission;
 
   int testAlertCalls = 0;
   String? previewedAudioSource;
@@ -23,6 +26,8 @@ class SettingsHarness {
   String? icsConnectUrl;
   int icsDisconnectCalls = 0;
   int diagnosticsCalls = 0;
+  int requestNotificationsCalls = 0;
+  int openNotificationSettingsCalls = 0;
 
   /// Makes the default test viewport tall enough that every row of the
   /// settings list is mounted without scrolling.
@@ -49,6 +54,9 @@ class SettingsHarness {
             onIcsConnect: (url) => icsConnectUrl = url,
             onIcsDisconnect: () => icsDisconnectCalls++,
             onOpenDiagnostics: () => diagnosticsCalls++,
+            notificationPermission: notificationPermission,
+            onRequestNotifications: () => requestNotificationsCalls++,
+            onOpenNotificationSettings: () => openNotificationSettingsCalls++,
           ),
         ),
       ),
@@ -508,6 +516,98 @@ void main() {
             findsOneWidget,
           );
         }
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+  }
+
+  testWidgets(
+    'notification row offers Enable Notifications when never asked',
+    (tester) async {
+      SettingsHarness.useTallViewport(tester);
+      final harness = SettingsHarness(
+        settings: AppSettings.defaults(),
+        notificationPermission: NotificationPermission.notDetermined,
+      );
+      await harness.pump(tester);
+
+      expect(find.byKey(const Key('settings.notifications')), findsOneWidget);
+      expect(find.byKey(const Key('settings.enableNotifications')),
+          findsOneWidget);
+      expect(find.byKey(const Key('settings.openNotificationSettings')),
+          findsNothing);
+
+      await tester.tap(find.byKey(const Key('settings.enableNotifications')));
+      await tester.pump();
+      expect(harness.requestNotificationsCalls, 1);
+      expect(harness.openNotificationSettingsCalls, 0);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'notification row offers Open Settings when permission is denied',
+    (tester) async {
+      SettingsHarness.useTallViewport(tester);
+      final harness = SettingsHarness(
+        settings: AppSettings.defaults(),
+        notificationPermission: NotificationPermission.denied,
+      );
+      await harness.pump(tester);
+
+      expect(find.byKey(const Key('settings.notifications')), findsOneWidget);
+      expect(find.byKey(const Key('settings.openNotificationSettings')),
+          findsOneWidget);
+      expect(find.byKey(const Key('settings.enableNotifications')),
+          findsNothing);
+
+      await tester
+          .tap(find.byKey(const Key('settings.openNotificationSettings')));
+      await tester.pump();
+      expect(harness.openNotificationSettingsCalls, 1);
+      expect(harness.requestNotificationsCalls, 0);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'notification row shows no action once permission is granted',
+    (tester) async {
+      SettingsHarness.useTallViewport(tester);
+      final harness = SettingsHarness(
+        settings: AppSettings.defaults(),
+        notificationPermission: NotificationPermission.granted,
+      );
+      await harness.pump(tester);
+
+      expect(find.byKey(const Key('settings.notifications')), findsOneWidget);
+      expect(find.text('Enabled'), findsOneWidget);
+      expect(find.byKey(const Key('settings.enableNotifications')),
+          findsNothing);
+      expect(find.byKey(const Key('settings.openNotificationSettings')),
+          findsNothing);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  for (final platform in [
+    TargetPlatform.linux,
+    TargetPlatform.windows,
+    TargetPlatform.android,
+  ]) {
+    testWidgets(
+      'notification row is hidden on $platform',
+      (tester) async {
+        SettingsHarness.useTallViewport(tester);
+        final harness = SettingsHarness(
+          settings: AppSettings.defaults(),
+          notificationPermission: NotificationPermission.notDetermined,
+        );
+        await harness.pump(tester);
+
+        expect(find.byKey(const Key('settings.notifications')), findsNothing);
+        expect(find.byKey(const Key('settings.enableNotifications')),
+            findsNothing);
       },
       variant: TargetPlatformVariant.only(platform),
     );

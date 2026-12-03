@@ -56,6 +56,7 @@ import '../ui/ringing_alert_view.dart';
 import '../ui/settings_screen.dart';
 import 'audio_preview.dart';
 import 'autostart_controller.dart';
+import 'notifications/notification_gateway.dart';
 import 'tray_controller.dart';
 import 'tray_platform.dart';
 
@@ -188,6 +189,29 @@ final eventKitPermissionPostureProvider =
   }
   await source.checkAuthorization();
   return source.permissionPosture;
+});
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+/// The macOS notification seam (deferred permission, immediate banners, the
+/// System Settings opener). Null off macOS; tests override it with a fake so
+/// no plugin or native channel is ever touched.
+final notificationGatewayProvider = Provider<NotificationGateway?>(
+  (ref) => appIsMacOS ? MacOSNotificationGateway() : null,
+);
+
+/// The live notification permission posture. Reading this provider probes
+/// passively; it never shows the OS prompt. Re-probed on resume through
+/// [OnboardingController.refreshNotificationPermission].
+final notificationPermissionProvider =
+    FutureProvider<NotificationPermission>((ref) async {
+  final gateway = ref.watch(notificationGatewayProvider);
+  if (gateway == null) {
+    return NotificationPermission.unknown;
+  }
+  return gateway.checkPermission();
 });
 
 // ---------------------------------------------------------------------------
@@ -1103,15 +1127,58 @@ Future<void> runTestAlertWithFeedback(Ref ref) async {
   final messenger = ref.read(scaffoldMessengerKeyProvider).currentState;
   switch (outcome) {
     case TestAlertFired():
-      messenger?.showSnackBar(
-        const SnackBar(
-          content: Text('Test alert is ringing - acknowledge to stop'),
-        ),
-      );
+      await _confirmTestAlertFired(ref, messenger);
     case TestAlertFailure(:final reason):
       messenger?.showSnackBar(
         SnackBar(content: Text('Could not start Test Alert: $reason')),
       );
+  }
+}
+
+/// Confirms the fired test alert on the root messenger and, on macOS, posts
+/// one immediate Notification Center banner alongside it when the permission
+/// is granted. The banner is strictly additional: a denied permission warns
+/// with an "Open Settings" action but never suppresses the full-screen
+/// alert, which has already rung by the time this runs.
+Future<void> _confirmTestAlertFired(
+  Ref ref,
+  ScaffoldMessengerState? messenger,
+) async {
+  const confirmation = 'Test alert is ringing - acknowledge to stop';
+  final gateway = ref.read(notificationGatewayProvider);
+  if (gateway == null) {
+    messenger?.showSnackBar(const SnackBar(content: Text(confirmation)));
+    return;
+  }
+  switch (await gateway.checkPermission()) {
+    case NotificationPermission.granted:
+      try {
+        await gateway.showTestNotification(
+          title: 'Attention Copilot',
+          body: confirmation,
+        );
+      } catch (error) {
+        debugPrint('test notification failed: $error');
+      }
+      messenger?.showSnackBar(const SnackBar(content: Text(confirmation)));
+    case NotificationPermission.denied:
+      messenger?.showSnackBar(
+        SnackBar(
+          content: const Text(
+            '$confirmation. Notifications are denied - enable them in '
+            'System Settings to also get a banner.',
+          ),
+          action: SnackBarAction(
+            label: 'Open Settings',
+            onPressed: () => unawaited(gateway.openSettings()),
+          ),
+        ),
+      );
+    case NotificationPermission.notDetermined ||
+          NotificationPermission.unknown:
+      // Never prompt here: the deferred permission request lives in
+      // Settings. The full-screen alert is the alarm; the banner is extra.
+      messenger?.showSnackBar(const SnackBar(content: Text(confirmation)));
   }
 }
 
@@ -1179,6 +1246,7 @@ class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && appIsMacOS) {
       unawaited(refreshEventKitPermission());
+      unawaited(refreshNotificationPermission());
     }
   }
 
@@ -1236,6 +1304,16 @@ class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
     } catch (error) {
       debugPrint('macOS calendar permission refresh failed: $error');
     }
+  }
+
+  /// Re-probes the notification permission after returning from System
+  /// Settings. Passive: the probe never shows the OS prompt.
+  Future<void> refreshNotificationPermission() async {
+    if (!appIsMacOS) {
+      return;
+    }
+    ref.invalidate(notificationPermissionProvider);
+    await ref.read(notificationPermissionProvider.future);
   }
 
   /// Stores the Google client id and runs the interactive OAuth flow
@@ -1598,6 +1676,12 @@ class SettingsRoute extends ConsumerWidget {
             onOpenDiagnostics: () => unawaited(
               Navigator.of(context).pushNamed(DiagnosticsRoute.path),
             ),
+            notificationPermission:
+                ref.watch(notificationPermissionProvider).value,
+            onRequestNotifications: () =>
+                unawaited(_requestNotifications(context, ref)),
+            onOpenNotificationSettings: () =>
+                unawaited(_openNotificationSettings(ref)),
           ),
         ),
       ),
@@ -1680,6 +1764,51 @@ class SettingsRoute extends ConsumerWidget {
             : null,
       ),
     );
+  }
+
+  /// The deferred in-context notification permission request (never at app
+  /// launch). Mirrors the calendar denial flow: every non-grant leaves a
+  /// SnackBar, a denial adds an "Open Settings" action.
+  Future<void> _requestNotifications(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final gateway = ref.read(notificationGatewayProvider);
+    if (gateway == null) {
+      return;
+    }
+    final outcome = await gateway.requestPermission();
+    await ref
+        .read(onboardingControllerProvider.notifier)
+        .refreshNotificationPermission();
+    if (!context.mounted) {
+      return;
+    }
+    switch (outcome) {
+      case NotificationPermissionGranted():
+        break;
+      case NotificationPermissionDenied():
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content:
+                const Text('Notifications are denied. Allow them in System Settings.'),
+            action: SnackBarAction(
+              label: 'Open Settings',
+              onPressed: () => unawaited(gateway.openSettings()),
+            ),
+          ),
+        );
+      case NotificationPermissionRequestFailed(:final reason):
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not request notification permission: $reason'),
+          ),
+        );
+    }
+  }
+
+  Future<void> _openNotificationSettings(WidgetRef ref) async {
+    await ref.read(notificationGatewayProvider)?.openSettings();
   }
 
   /// Applies the tray/autostart extras to the OS after a settings change.
