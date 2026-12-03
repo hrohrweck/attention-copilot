@@ -132,10 +132,29 @@ Rules, all enforced by the engine and covered by its test suite:
   cycles, volume ramp, window re-raise and accent change; a 1 s heartbeat
   runs only while ringing (30 s while anything is pending).
 
-The desktop alert surface is an always-on-top full-screen window (one per
-connected display when more than one is attached) with looping audio; the
-Android surface is an exact alarm with a full-screen intent, a foreground
-service while ringing, and boot-time rescheduling of the persisted set.
+The desktop alert surface raises the app's single native window to
+always-on-top full-screen with looping audio — `window_manager` manages one
+window per process, so a multi-display setup rings on the primary display
+only. While ringing, the main window's content is replaced by the
+acknowledgement-gated `RingingAlertView`; acknowledging restores the window
+flags and returns it to the agenda (the window is never closed or hidden to
+end an alert, and a close attempt during ringing re-raises instead of
+ending anything). The Android surface is an exact alarm with a full-screen
+intent, a foreground service while ringing, and boot-time rescheduling of
+the persisted set.
+
+## macOS notifications
+
+macOS additionally posts local Notification Center banners via
+`flutter_local_notifications` (22.3.1) behind a mockable gateway
+(`lib/app/notifications/notification_gateway.dart`). The permission prompt
+fires once, in context — never at app launch; a `notDetermined` vs
+`denied` distinction comes from a tiny native bridge
+(`macos/Runner/NotificationSettingsPlugin.swift`), because the plugin's
+own `checkPermissions` cannot tell the two apart. Test Alert posts one
+immediate banner when granted; a denial degrades to a visible warning and
+the full-screen alarm still rings. This is local notification only — see
+"why push notifications are not used" below.
 
 ## Why Windows' native calendar is excluded
 

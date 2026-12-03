@@ -142,12 +142,34 @@ run).
   mechanisms — macOS Focus modes suppress *notifications*, not app audio.
   If the window is not raising, check the escalation settings in Settings
   (re-raise happens after 60 s by default).
-- Multi-monitor: with more than one display the app opens one alert window
-  **per display** (Settings → alert-on-all-displays, default on when 2+
-  displays exist). If a display was hot-plugged mid-alert, acknowledge and
+- The app has exactly one native window: the alert takes it full-screen on
+  the primary display (per-display alert windows are a known limitation,
+  not a bug). If a display was hot-plugged mid-alert, acknowledge and
   fire a Test Alert to verify the current layout.
-- If the alert never appears at all, it was deferred — see
-  "Why was an alert deferred?" above.
+- If a *meeting* alert never appears at all, it was deferred — see
+  "Why was an alert deferred?" above. **Test Alert** never defers: it rings
+  immediately regardless of presence or lock state, so use it to separate
+  deferral problems from surface problems.
+
+## macOS: calendar access was denied
+
+- Settings → macOS calendar integration asks macOS once; if you denied it,
+  the prompt never reappears. Use the **Open Settings** action in Settings
+  or on the agenda banner — it opens System Settings → Privacy & Security →
+  Calendars — and the app re-checks the grant the moment you return.
+- If the row stays off after granting, grant **full access** (read), not
+  write-only: a write-only grant is reported as such and cannot read events.
+
+## macOS: no notification banner on Test Alert
+
+- The first Test Alert triggers the notification permission prompt once. If
+  you declined it, macOS will not ask again: use **Open Settings** on the
+  notification row, or System Settings → Notifications → Attention Copilot,
+  then fire another Test Alert.
+- Focus / Do Not Disturb suppresses banners even when permission is
+  granted — the full-screen alarm still rings; only the banner is quiet.
+- A denied notification permission never blocks the full-screen alarm: the
+  app shows a warning and keeps ringing.
 
 ## Google sign-in never opens / times out
 
