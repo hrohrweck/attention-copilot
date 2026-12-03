@@ -54,6 +54,7 @@ import '../ui/agenda_screen.dart';
 import '../ui/onboarding_wizard.dart';
 import '../ui/ringing_alert_view.dart';
 import '../ui/settings_screen.dart';
+import 'audio_preview.dart';
 import 'autostart_controller.dart';
 import 'tray_controller.dart';
 import 'tray_platform.dart';
@@ -1407,6 +1408,8 @@ class SettingsRoute extends ConsumerWidget {
           },
           onTestAlert: () =>
               unawaited(ref.read(testAlertControllerProvider.notifier).fire()),
+          onPreviewAudio: (sourceId) =>
+              unawaited(_previewAudio(context, sourceId)),
           onGoogleConnect: (clientId) =>
               unawaited(onboarding.connectGoogle(clientId)),
           onGoogleDisconnect: () => unawaited(_disconnectGoogle(ref)),
@@ -1418,6 +1421,24 @@ class SettingsRoute extends ConsumerWidget {
         ),
       ),
     );
+  }
+
+  Future<void> _previewAudio(BuildContext context, String sourceId) async {
+    final outcome = await previewAudio(
+      sourceId: sourceId,
+      playSystemSound: () => SystemSound.play(SystemSoundType.alert),
+    );
+    if (!context.mounted) return;
+
+    switch (outcome) {
+      case AudioPreviewSuccess():
+        break;
+      case AudioPreviewFailure(:final reason):
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Audio preview failed: $reason')),
+        );
+        break;
+    }
   }
 
   /// Applies the tray/autostart extras to the OS after a settings change.
