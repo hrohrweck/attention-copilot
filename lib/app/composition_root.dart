@@ -1459,6 +1459,16 @@ class HomeRouter extends ConsumerWidget {
           clock: ref.read(clockProvider),
           timezone: timezoneReady,
           onJoinMeeting: ref.read(openUrlProvider),
+          onGrantCalendarAccess: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .requestPermission(sourceId),
+          ),
+          onOpenCalendarSettings: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .openSystemSettings(sourceId),
+          ),
         ),
         data: (state) => AgendaScreen(
           occurrences: state.occurrences,
@@ -1470,6 +1480,16 @@ class HomeRouter extends ConsumerWidget {
           clock: ref.read(clockProvider),
           timezone: timezoneReady,
           onJoinMeeting: ref.read(openUrlProvider),
+          onGrantCalendarAccess: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .requestPermission(sourceId),
+          ),
+          onOpenCalendarSettings: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .openSystemSettings(sourceId),
+          ),
         ),
       ),
     );

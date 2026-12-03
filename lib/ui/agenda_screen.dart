@@ -49,6 +49,8 @@ class AgendaScreen extends StatefulWidget {
     required this.clock,
     required this.timezone,
     required this.onJoinMeeting,
+    this.onGrantCalendarAccess,
+    this.onOpenCalendarSettings,
     this.lookAhead = const Duration(hours: 24),
   });
 
@@ -81,6 +83,15 @@ class AgendaScreen extends StatefulWidget {
 
   /// Opens the conference URL of a meeting's Join action.
   final void Function(String url) onJoinMeeting;
+
+  /// Requests calendar access for a permission-denied source that was never
+  /// asked (the request-first flow). Null hides the Grant action.
+  final void Function(String sourceId)? onGrantCalendarAccess;
+
+  /// Opens the system calendar privacy settings for a source whose access
+  /// was denied, restricted or write-only. Null hides the Open Settings
+  /// action.
+  final void Function(String sourceId)? onOpenCalendarSettings;
 
   /// How far beyond the end of today upcoming meetings are listed
   /// (bounded window; never an unbounded list).
@@ -205,6 +216,8 @@ class _AgendaScreenState extends State<AgendaScreen> {
                 _SourceErrorBanner(
                   errors: errors,
                   names: widget.sourceDisplayNames,
+                  onGrantCalendarAccess: widget.onGrantCalendarAccess,
+                  onOpenCalendarSettings: widget.onOpenCalendarSettings,
                 ),
               if (next != null)
                 _NextMeetingCard(
@@ -287,6 +300,15 @@ class _AgendaScreenState extends State<AgendaScreen> {
           details: <String>[
             for (final entry in errors)
               '${_sourceName(entry.key)}: ${_sourceErrorReason(entry.value)}',
+          ],
+          actions: <Widget>[
+            for (final entry in errors)
+              ?_permissionAction(
+                entry.key,
+                entry.value,
+                widget.onGrantCalendarAccess,
+                widget.onOpenCalendarSettings,
+              ),
           ],
         );
       case AgendaEmptyReason.none:
@@ -568,10 +590,17 @@ class _SectionHeader extends StatelessWidget {
 /// Prominent, always-visible explanation of which sources failed and why.
 /// Never hides the healthy sources' events: it is shown alongside the list.
 class _SourceErrorBanner extends StatelessWidget {
-  const _SourceErrorBanner({required this.errors, required this.names});
+  const _SourceErrorBanner({
+    required this.errors,
+    required this.names,
+    this.onGrantCalendarAccess,
+    this.onOpenCalendarSettings,
+  });
 
   final List<MapEntry<String, SourceStatus>> errors;
   final Map<String, String> names;
+  final void Function(String sourceId)? onGrantCalendarAccess;
+  final void Function(String sourceId)? onOpenCalendarSettings;
 
   @override
   Widget build(BuildContext context) {
@@ -607,7 +636,7 @@ class _SourceErrorBanner extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 4),
-          for (final entry in errors)
+          for (final entry in errors) ...<Widget>[
             Padding(
               padding: const EdgeInsets.only(top: 2),
               child: Text(
@@ -619,6 +648,22 @@ class _SourceErrorBanner extends StatelessWidget {
                 ),
               ),
             ),
+            if (_permissionAction(
+              entry.key,
+              entry.value,
+              onGrantCalendarAccess,
+              onOpenCalendarSettings,
+              foregroundColor: scheme.onErrorContainer,
+            )
+                case final action?)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: action,
+                ),
+              ),
+          ],
         ],
       ),
     );
@@ -665,12 +710,14 @@ class _EmptyState extends StatelessWidget {
     required this.title,
     required this.message,
     this.details = const <String>[],
+    this.actions = const <Widget>[],
   });
 
   final IconData icon;
   final String title;
   final String message;
   final List<String> details;
+  final List<Widget> actions;
 
   @override
   Widget build(BuildContext context) {
@@ -708,6 +755,10 @@ class _EmptyState extends StatelessWidget {
                   textAlign: TextAlign.center,
                 ),
               ),
+          ],
+          if (actions.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            for (final action in actions) action,
           ],
         ],
       ),
@@ -751,6 +802,56 @@ String _countdownSemanticsLabel(Duration remaining) {
     return 'starts in about ${remaining.inHours} hours';
   }
   return 'starts in about ${remaining.inDays} days';
+}
+
+/// The button that makes a permission-denied source actionable, chosen by
+/// the typed [SourceStatus.permissionPosture] — never by matching the reason
+/// text: a source that was never asked gets the request-first Grant flow, a
+/// denied/restricted/write-only one is sent to the system settings. Null
+/// when the posture carries no action or the matching callback is not wired.
+Widget? _permissionAction(
+  String sourceId,
+  SourceStatus status,
+  void Function(String sourceId)? onGrantCalendarAccess,
+  void Function(String sourceId)? onOpenCalendarSettings, {
+  Color? foregroundColor,
+}) {
+  Widget button(Key key, String label, VoidCallback onPressed) => TextButton(
+        key: key,
+        onPressed: onPressed,
+        style: foregroundColor == null
+            ? null
+            : TextButton.styleFrom(foregroundColor: foregroundColor),
+        child: Text(label),
+      );
+
+  switch (status.permissionPosture) {
+    case null:
+    case SourcePermissionPosture.unsupported:
+      return null;
+    case SourcePermissionPosture.notDetermined:
+      final onGrant = onGrantCalendarAccess;
+      if (onGrant == null) {
+        return null;
+      }
+      return button(
+        const ValueKey('agenda.grantCalendarAccess'),
+        'Grant calendar access',
+        () => onGrant(sourceId),
+      );
+    case SourcePermissionPosture.denied:
+    case SourcePermissionPosture.restricted:
+    case SourcePermissionPosture.writeOnly:
+      final onOpen = onOpenCalendarSettings;
+      if (onOpen == null) {
+        return null;
+      }
+      return button(
+        const ValueKey('agenda.openCalendarSettings'),
+        'Open Settings',
+        () => onOpen(sourceId),
+      );
+  }
 }
 
 String _sourceErrorReason(SourceStatus status) {

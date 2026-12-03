@@ -77,6 +77,8 @@ void main() {
     Future<void> Function()? onRefresh,
     required DateTime Function() clock,
     void Function(String url)? onJoinMeeting,
+    void Function(String sourceId)? onGrantCalendarAccess,
+    void Function(String sourceId)? onOpenCalendarSettings,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -94,6 +96,8 @@ void main() {
           clock: clock,
           timezone: berlin,
           onJoinMeeting: onJoinMeeting ?? (_) {},
+          onGrantCalendarAccess: onGrantCalendarAccess,
+          onOpenCalendarSettings: onOpenCalendarSettings,
         ),
       ),
     );
@@ -580,6 +584,247 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(refreshCalls, 2);
+    });
+  });
+
+  group('permission actions', () {
+    testWidgets('the empty state offers Grant calendar access when the '
+        'permission was never asked', (tester) async {
+      final now = DateTime.utc(2026, 9, 18, 8);
+      await pumpAgenda(
+        tester,
+        occurrences: const [],
+        statuses: const {
+          'eventkit': SourceStatus.permissionDenied(
+            'access not requested yet',
+            SourcePermissionPosture.notDetermined,
+          ),
+        },
+        sourceDisplayNames: const {'eventkit': 'Work'},
+        clock: () => now,
+        onGrantCalendarAccess: (_) {},
+        onOpenCalendarSettings: (_) {},
+      );
+
+      final emptyState = find.byKey(const ValueKey('empty-sourceError'));
+      expect(emptyState, findsOneWidget);
+      expect(find.text('Work: access not requested yet'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: emptyState,
+          matching: find.byKey(const ValueKey('agenda.grantCalendarAccess')),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Grant calendar access'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('agenda.openCalendarSettings')),
+        findsNothing,
+      );
+    });
+
+    testWidgets('the empty state offers Open Settings when the permission '
+        'was denied, restricted or write-only', (tester) async {
+      final now = DateTime.utc(2026, 9, 18, 8);
+      for (final posture in <SourcePermissionPosture>[
+        SourcePermissionPosture.denied,
+        SourcePermissionPosture.restricted,
+        SourcePermissionPosture.writeOnly,
+      ]) {
+        await pumpAgenda(
+          tester,
+          occurrences: const [],
+          statuses: {
+            'eventkit': SourceStatus.permissionDenied(
+              'access is unavailable',
+              posture,
+            ),
+          },
+          sourceDisplayNames: const {'eventkit': 'Work'},
+          clock: () => now,
+          onGrantCalendarAccess: (_) {},
+          onOpenCalendarSettings: (_) {},
+        );
+
+        expect(
+          find.byKey(const ValueKey('empty-sourceError')),
+          findsOneWidget,
+        );
+        expect(find.text('Work: access is unavailable'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('empty-sourceError')),
+            matching: find.byKey(const ValueKey('agenda.openCalendarSettings')),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Open Settings'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('agenda.grantCalendarAccess')),
+          findsNothing,
+        );
+      }
+    });
+
+    testWidgets('the source-error banner offers the matching action when '
+        'events coexist with a denied permission', (tester) async {
+      final now = DateTime.utc(2026, 9, 18, 8);
+      final event = occ(
+        id: 'sync',
+        title: 'Design sync',
+        source: work,
+        startUtc: DateTime.utc(2026, 9, 18, 9),
+        endUtc: DateTime.utc(2026, 9, 18, 10),
+      );
+      final banner = find.byKey(const ValueKey('source-error-banner'));
+
+      await pumpAgenda(
+        tester,
+        occurrences: [event],
+        statuses: const {
+          'eventkit': SourceStatus.permissionDenied(
+            null,
+            SourcePermissionPosture.notDetermined,
+          ),
+        },
+        sourceDisplayNames: const {'eventkit': 'Work'},
+        clock: () => now,
+        onGrantCalendarAccess: (_) {},
+        onOpenCalendarSettings: (_) {},
+      );
+
+      expect(banner, findsOneWidget);
+      expect(find.text('Work: calendar access denied'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: banner,
+          matching: find.byKey(const ValueKey('agenda.grantCalendarAccess')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('agenda.openCalendarSettings')),
+        findsNothing,
+      );
+
+      await pumpAgenda(
+        tester,
+        occurrences: [event],
+        statuses: const {
+          'eventkit': SourceStatus.permissionDenied(
+            null,
+            SourcePermissionPosture.denied,
+          ),
+        },
+        sourceDisplayNames: const {'eventkit': 'Work'},
+        clock: () => now,
+        onGrantCalendarAccess: (_) {},
+        onOpenCalendarSettings: (_) {},
+      );
+
+      expect(banner, findsOneWidget);
+      expect(
+        find.descendant(
+          of: banner,
+          matching: find.byKey(const ValueKey('agenda.openCalendarSettings')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('agenda.grantCalendarAccess')),
+        findsNothing,
+      );
+    });
+
+    testWidgets('tapping Grant calendar access invokes the callback once '
+        'with the source id', (tester) async {
+      final now = DateTime.utc(2026, 9, 18, 8);
+      final granted = <String>[];
+      await pumpAgenda(
+        tester,
+        occurrences: const [],
+        statuses: const {
+          'eventkit': SourceStatus.permissionDenied(
+            null,
+            SourcePermissionPosture.notDetermined,
+          ),
+        },
+        sourceDisplayNames: const {'eventkit': 'Work'},
+        clock: () => now,
+        onGrantCalendarAccess: granted.add,
+        onOpenCalendarSettings: (_) {},
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('agenda.grantCalendarAccess')),
+      );
+      await tester.pump();
+      expect(granted, ['eventkit']);
+    });
+
+    testWidgets('tapping Open Settings invokes the callback once with the '
+        'source id', (tester) async {
+      final now = DateTime.utc(2026, 9, 18, 8);
+      final opened = <String>[];
+      await pumpAgenda(
+        tester,
+        occurrences: const [],
+        statuses: const {
+          'eventkit': SourceStatus.permissionDenied(
+            null,
+            SourcePermissionPosture.denied,
+          ),
+        },
+        sourceDisplayNames: const {'eventkit': 'Work'},
+        clock: () => now,
+        onGrantCalendarAccess: (_) {},
+        onOpenCalendarSettings: opened.add,
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('agenda.openCalendarSettings')),
+      );
+      await tester.pump();
+      expect(opened, ['eventkit']);
+    });
+
+    testWidgets('ordinary errors, idle sources and posture-less denials '
+        'show no permission actions', (tester) async {
+      final now = DateTime.utc(2026, 9, 18, 8);
+      await pumpAgenda(
+        tester,
+        occurrences: const [],
+        statuses: const {
+          'eventkit': SourceStatus.error('HTTP 500'),
+          'ics:team': SourceStatus.idle(),
+          'google:acct': SourceStatus.permissionDenied('user denied access'),
+        },
+        sourceDisplayNames: const {
+          'eventkit': 'Work',
+          'ics:team': 'Team ICS feed',
+          'google:acct': 'Google Calendar',
+        },
+        clock: () => now,
+        onGrantCalendarAccess: (_) {},
+        onOpenCalendarSettings: (_) {},
+      );
+
+      expect(find.byKey(const ValueKey('empty-sourceError')), findsOneWidget);
+      expect(find.text('Work: HTTP 500'), findsOneWidget);
+      expect(
+        find.text('Google Calendar: user denied access'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('agenda.grantCalendarAccess')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('agenda.openCalendarSettings')),
+        findsNothing,
+      );
+      expect(find.text('Grant calendar access'), findsNothing);
+      expect(find.text('Open Settings'), findsNothing);
     });
   });
 
