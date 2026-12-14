@@ -15,7 +15,10 @@ concurrency:
 jobs:
   linux:
     name: linux (analyze + test + build)
-    runs-on: ubuntu-latest
+    # Pinned to 22.04: on ubuntu-latest (26.04) the newer libayatana-appindicator
+    # headers mark app_indicator_new deprecated and the tray_manager plugin's
+    # C++ fails the build under -Werror. Revisit when tray_manager ships a fix.
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
