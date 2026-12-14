@@ -51,7 +51,7 @@ flutter run -d <your-device>        # or: flutter build macos|windows|linux|apk
      `webcal` calendar URL — zero sign-in required.
 3. The today-first agenda appears with the next meeting dominant.
 4. Press **Test Alert** (Settings gear, or the tray menu) — a full-screen
-   alert rings a few seconds later and stops only when you acknowledge it.
+   alert rings immediately and stops only when you acknowledge it.
    If it doesn't ring, see
    [Troubleshooting](docs/TROUBLESHOOTING.md).
 
@@ -63,9 +63,12 @@ Done. You now have acknowledgement-gated alerts at your configured lead times
 - **Today-first agenda** — the current day's appointments in chronological
   order, with the next meeting visually dominant and a live countdown.
   All-day events get their own strip; past meetings are muted.
-- **Un-ignorable alerts** — full-screen always-on-top window (one per
-  connected display) plus looping audio. Closing the window does not stop
+- **Un-ignorable alerts** — the app window goes full-screen and
+  always-on-top with looping audio. Closing the window does not stop
   it: **explicit acknowledgement is the only way an alert ends.**
+- **macOS notifications** — in addition to the full-screen alarm, macOS
+  posts a Notification Center banner; enable it once from Settings and the
+  alert is visible even when the app is in the background.
 - **Configurable lead times** — one or more lead times per meeting (default
   10 + 1 minutes). Short lead times use the loud urgent profile; long ones
   the gentle heads-up chime.

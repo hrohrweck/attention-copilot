@@ -27,6 +27,7 @@ import 'package:timezone/data/latest.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 import 'package:window_manager/window_manager.dart';
 
+import '../alert/alert_operation_report.dart';
 import '../alert/alert_platform_driver.dart';
 import '../alert/alert_surface.dart';
 import '../alert/android_alert_scheduler.dart';
@@ -46,7 +47,6 @@ import '../diagnostics/diagnostics_view.dart' as diagnostics;
 import '../domain/alert_engine.dart';
 import '../domain/alert_policy.dart';
 import '../domain/models/event_occurrence.dart';
-import '../domain/models/meeting_join_info.dart';
 import '../presence/presence_factory.dart';
 import '../presence/presence_service.dart';
 import '../presence/presence_state.dart';
@@ -54,7 +54,9 @@ import '../ui/agenda_screen.dart';
 import '../ui/onboarding_wizard.dart';
 import '../ui/ringing_alert_view.dart';
 import '../ui/settings_screen.dart';
+import 'audio_preview.dart';
 import 'autostart_controller.dart';
+import 'notifications/notification_gateway.dart';
 import 'tray_controller.dart';
 import 'tray_platform.dart';
 
@@ -129,27 +131,88 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     return result.settings;
   }
 
-  /// Persists [next] and publishes it to the UI.
+  /// Persists [next] and publishes it to the UI. Extras have their own write
+  /// path below, so an ordinary settings save always keeps the latest extras.
   Future<void> save(AppSettings next) async {
+    final current = state.requireValue;
+    final persisted = next.copyWith(extras: current.extras);
+    await ref.read(settingsStoreProvider).save(persisted);
+    state = AsyncData(persisted);
+  }
+
+  /// Persists extras through the same document and write path as settings.
+  /// The ICS URL is excluded here as well as in [SettingsExtras.toJson], so a
+  /// secret never enters either the settings state or plaintext storage.
+  Future<void> saveExtras(SettingsExtras extras) async {
+    final current = state.requireValue;
+    final next = current.copyWith(extras: extras.copyWith(icsUrl: null));
     await ref.read(settingsStoreProvider).save(next);
     state = AsyncData(next);
   }
 }
 
-/// The presentation-layer settings ([SettingsExtras]) that are not part of
-/// the persisted document yet.
-final settingsExtrasProvider = NotifierProvider<SettingsExtrasNotifier,
-    SettingsExtras>(SettingsExtrasNotifier.new);
+/// The persisted presentation-layer settings ([SettingsExtras]).
+final settingsExtrasProvider =
+    AsyncNotifierProvider<SettingsExtrasNotifier, SettingsExtras>(
+        SettingsExtrasNotifier.new);
 
-/// Holds the live [SettingsExtras]; persisted wiring lands with the extras
-/// store todo.
-class SettingsExtrasNotifier extends Notifier<SettingsExtras> {
+/// Loads [SettingsExtras] from the settings document and writes every change
+/// back through [SettingsNotifier]. Callers can await [save] when they need
+/// the durable value, while the UI still publishes the new state immediately.
+class SettingsExtrasNotifier extends AsyncNotifier<SettingsExtras> {
   @override
-  SettingsExtras build() => SettingsExtras.defaults;
+  Future<SettingsExtras> build() async {
+    final settings = await ref.read(settingsProvider.future);
+    final icsUrl = await ref.read(secretStoreProvider).readIcsBearerUrl();
+    return settings.extras.copyWith(icsUrl: icsUrl);
+  }
 
-  /// Publishes [next] to the UI; callers apply the side effects.
-  void update(SettingsExtras next) => state = next;
+  /// Publishes [next] immediately, then completes once it is persisted.
+  Future<void> save(SettingsExtras next) async {
+    state = AsyncData(next);
+    await ref.read(settingsProvider.notifier).saveExtras(next);
+  }
 }
+
+/// Stable registry id of the macOS EventKit source.
+const String eventKitSourceId = 'eventkit';
+
+/// The last native EventKit permission posture, or `null` when access is
+/// granted, the native status is unknown, or EventKit is absent. Reading this
+/// provider probes authorization passively; it never displays a prompt.
+final eventKitPermissionPostureProvider =
+    FutureProvider<SourcePermissionPosture?>((ref) async {
+  final registry = await ref.watch(registryProvider.future);
+  final source = registry.lookup(eventKitSourceId);
+  if (source is! EventKitSource) {
+    return null;
+  }
+  await source.checkAuthorization();
+  return source.permissionPosture;
+});
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+/// The macOS notification seam (deferred permission, immediate banners, the
+/// System Settings opener). Null off macOS; tests override it with a fake so
+/// no plugin or native channel is ever touched.
+final notificationGatewayProvider = Provider<NotificationGateway?>(
+  (ref) => appIsMacOS ? MacOSNotificationGateway() : null,
+);
+
+/// The live notification permission posture. Reading this provider probes
+/// passively; it never shows the OS prompt. Re-probed on resume through
+/// [OnboardingController.refreshNotificationPermission].
+final notificationPermissionProvider =
+    FutureProvider<NotificationPermission>((ref) async {
+  final gateway = ref.watch(notificationGatewayProvider);
+  if (gateway == null) {
+    return NotificationPermission.unknown;
+  }
+  return gateway.checkPermission();
+});
 
 // ---------------------------------------------------------------------------
 // Calendar sources
@@ -182,7 +245,7 @@ class RegistryRevisionNotifier extends Notifier<int> {
 final registryProvider = FutureProvider<CalendarSourceRegistry>((ref) async {
   ref.watch(registryRevisionProvider);
   final settings = await ref.watch(settingsProvider.future);
-  final extras = ref.watch(settingsExtrasProvider);
+  final extras = await ref.watch(settingsExtrasProvider.future);
   final secrets = ref.watch(secretStoreProvider);
   final clock = ref.watch(clockProvider);
 
@@ -383,7 +446,8 @@ AlertLeadTime _leadTimeForMinutes(int minutes) => minutes >= 5
 /// and the snooze switch from [AppSettings.snoozeEnabled].
 final alertPolicyProvider = Provider<AlertPolicy>((ref) {
   final settings = ref.watch(settingsProvider).value ?? AppSettings.defaults();
-  final extras = ref.watch(settingsExtrasProvider);
+  final extras =
+      ref.watch(settingsExtrasProvider).value ?? SettingsExtras.defaults;
   final repeatEvery = Duration(seconds: extras.repeatIntervalSeconds);
   final holdAfter = Duration(minutes: extras.maxAlertDurationMinutes);
   return AlertPolicy(
@@ -516,32 +580,13 @@ final alertSchedulerPortProvider = Provider<AlertSchedulerPort>((ref) {
   return ref.watch(desktopSchedulerPortProvider);
 });
 
-/// One alert currently ringing on Android, as presented by the
-/// `AlertActivity` full-screen surface.
-class RingingAlarm {
-  const RingingAlarm({
-    required this.alarmId,
-    required this.occurrenceId,
-    required this.startUtc,
-    required this.title,
-    required this.accent,
-    this.joinInfo,
-  });
-
-  final String alarmId;
-  final String occurrenceId;
-  final DateTime startUtc;
-  final String title;
-  final String accent;
-  final MeetingJoinInfo? joinInfo;
-}
-
-/// The alert currently ringing on Android (set by the engine surface when
-/// the engine fires, cleared when it stops).
+/// The alert currently ringing, shown by the platform's ringing surface (the
+/// desktop main window or the Android `AlertActivity`). Set by the engine
+/// surface when the engine fires, cleared when it stops.
 final ringingAlarmProvider =
     NotifierProvider<RingingAlarmNotifier, RingingAlarm?>(RingingAlarmNotifier.new);
 
-/// Holds the currently ringing Android alert.
+/// Holds the currently ringing alert.
 class RingingAlarmNotifier extends Notifier<RingingAlarm?> {
   @override
   RingingAlarm? build() => null;
@@ -557,10 +602,19 @@ class RingingAlarmNotifier extends Notifier<RingingAlarm?> {
   }
 }
 
+/// The app-wide alert failure reporter: the alert surface reports
+/// asynchronous window/audio failures here, and the root
+/// [AlertFailureSnackBarListener] surfaces them as SnackBars. A singleton so
+/// the surface and the listener share one instance.
+final alertFailureReporterProvider = Provider<LoggingAlertFailureReporter>(
+  (ref) => LoggingAlertFailureReporter(),
+);
+
 /// The engine's user-facing surface for the current platform:
 ///
 ///  * desktop: the always-on-top, acknowledgement-gated [DesktopAlertSurface]
-///    over `window_manager` + `audioplayers`;
+///    over `window_manager` + `audioplayers`, recording the ringing alert for
+///    the main-window ringing host;
 ///  * Android: the notification-driven surface that starts the ringing
 ///    keep-alive service and records the ringing alert for `AlertActivity`.
 final alertSurfaceProvider = Provider<AlertSurfacePort>((ref) {
@@ -575,7 +629,15 @@ final alertSurfaceProvider = Provider<AlertSurfacePort>((ref) {
           ref.read(ringingAlarmProvider.notifier).clearIf(alarmId),
     );
   }
-  return DesktopAlertSurface(driver: WindowManagerAudioDriver());
+  return DesktopAlertSurface(
+    driver: WindowManagerAudioDriver(),
+    occurrences: () => ref.read(agendaStateProvider).value?.occurrences ??
+        const <EventOccurrence>[],
+    onRing: (alarm) => ref.read(ringingAlarmProvider.notifier).set(alarm),
+    onStop: (alarmId) =>
+        ref.read(ringingAlarmProvider.notifier).clearIf(alarmId),
+    failureReporter: ref.watch(alertFailureReporterProvider),
+  );
 });
 
 /// Android engine surface: `ring` starts the foreground keep-alive service
@@ -799,6 +861,12 @@ class HeartbeatNotifier extends Notifier<void> {
 final navigatorKeyProvider =
     Provider<GlobalKey<NavigatorState>>((ref) => GlobalKey<NavigatorState>());
 
+/// The root `GlobalKey<ScaffoldMessengerState>`, so non-widget callers (the
+/// tray, the failure listener) can show SnackBars without a [BuildContext].
+final scaffoldMessengerKeyProvider = Provider<GlobalKey<ScaffoldMessengerState>>(
+  (ref) => GlobalKey<ScaffoldMessengerState>(),
+);
+
 /// The real tray backend on desktop, null everywhere else.
 final trayPlatformProvider =
     Provider<TrayPlatform?>((ref) => appIsDesktop ? TrayManagerTrayPlatform() : null);
@@ -817,8 +885,7 @@ final trayControllerProvider = Provider<TrayController?>((ref) {
         await windowManager.show();
         await windowManager.focus();
       },
-      onTestAlert: () =>
-          ref.read(testAlertControllerProvider.notifier).fire(),
+      onTestAlert: () => ref.read(testAlertRunnerProvider)(),
       onOpenSettings: () async {
         final navigator = ref.read(navigatorKeyProvider).currentState;
         if (navigator != null) {
@@ -882,13 +949,17 @@ class AppBootstrapper extends Notifier<void> {
   Future<void> _startDeferral() async {
     final coordinator = await ref.read(deferralCoordinatorProvider.future);
     final extrasSub = ref.listen(settingsExtrasProvider, (previous, next) {
+      final extras = next.value;
+      if (extras == null) {
+        return;
+      }
       coordinator.quietWhenAwayThreshold =
-          Duration(minutes: next.quietWhenAwayMinutes);
-      coordinator.alertEvenWhileLockedOrAway = next.alertWhileLockedOrAway;
-      unawaited(_applySystemIntegration(next));
+          Duration(minutes: extras.quietWhenAwayMinutes);
+      coordinator.alertEvenWhileLockedOrAway = extras.alertWhileLockedOrAway;
+      unawaited(_applySystemIntegration(extras));
     });
     ref.onDispose(extrasSub.close);
-    final extras = ref.read(settingsExtrasProvider);
+    final extras = await ref.read(settingsExtrasProvider.future);
     coordinator.quietWhenAwayThreshold =
         Duration(minutes: extras.quietWhenAwayMinutes);
     coordinator.alertEvenWhileLockedOrAway = extras.alertWhileLockedOrAway;
@@ -919,7 +990,7 @@ class AppBootstrapper extends Notifier<void> {
     await windowManager.waitUntilReadyToShow();
     await windowManager.show();
 
-    final extras = ref.read(settingsExtrasProvider);
+    final extras = await ref.read(settingsExtrasProvider.future);
     await _applySystemIntegration(extras);
   }
 
@@ -990,38 +1061,147 @@ final openUrlProvider =
 final testAlertControllerProvider =
     NotifierProvider<TestAlertController, void>(TestAlertController.new);
 
-/// Fires a real end-to-end test alert through the engine: a synthetic
-/// occurrence starting a few seconds from now is planned with a zero lead
-/// time and fired on the next tick, so the real surface rings and only
-/// explicit acknowledgement stops it. A later agenda re-plan retires the
-/// synthetic occurrence unless it is still ringing.
+/// The result of one [TestAlertController.fire] attempt: the alert either
+/// rang or the caller gets the exact reason it did not — never silence.
+sealed class TestAlertOutcome {
+  const TestAlertOutcome();
+}
+
+/// The surface accepted the ring; the test alert is now ringing.
+final class TestAlertFired extends TestAlertOutcome {
+  const TestAlertFired();
+}
+
+/// The test alert could not start; [reason] is shown to the user.
+final class TestAlertFailure extends TestAlertOutcome {
+  const TestAlertFailure(this.reason);
+
+  /// Why the alert could not start (e.g. another alert is already ringing,
+  /// or the surface rejected the ring).
+  final String reason;
+}
+
+/// Rings the test alert INSTANTLY through the real alert surface: no delay,
+/// no engine planning, no presence deferral, and nothing an agenda re-plan
+/// can retire. The engine never sees the trigger, so its pending set,
+/// persistence and heartbeat stay untouched; acknowledgement stops it at the
+/// surface (see [acknowledgeRingingAlarmProvider]).
 class TestAlertController extends Notifier<void> {
+  /// The reserved alarm/occurrence id of the test alert. It can never
+  /// collide with a real alarm id (`<occurrenceId>#lead<seconds>`), which is
+  /// how the acknowledgement routing recognises it.
+  static const String testAlertAlarmId = 'test-alert';
+
   @override
   void build() {}
 
-  /// Fires the test alert.
-  Future<void> fire() async {
-    final engine = await ref.read(alertEngineProvider.future);
-    final policy = ref.read(alertPolicyProvider);
-    final clock = ref.read(clockProvider);
-    final now = clock();
-    final start = now.add(const Duration(seconds: 5));
-    final agenda = ref.read(agendaStateProvider).value?.occurrences ??
-        const <EventOccurrence>[];
-    engine.plan(
-      [
-        for (final occurrence in agenda) _AlertOccurrenceAdapter(occurrence),
-        _TestAlertOccurrence(
-          start: start,
-          end: start.add(const Duration(minutes: 30)),
-        ),
-      ],
-      policy,
-      now,
+  /// Fires the test alert. Returns [TestAlertFired] once the surface
+  /// accepted the ring synchronously, or [TestAlertFailure] with the reason
+  /// it could not ring.
+  Future<TestAlertOutcome> fire() async {
+    if (ref.read(ringingAlarmProvider) != null) {
+      return const TestAlertFailure('an alert is already ringing');
+    }
+    final trigger = AlertTrigger(
+      alarmId: testAlertAlarmId,
+      occurrenceId: testAlertAlarmId,
+      instant: ref.read(clockProvider)(),
+      lead: const AlertLeadTime(Duration.zero, _urgentProfile),
     );
-    engine.onTick(now.add(const Duration(seconds: 6)));
+    try {
+      ref.read(alertSurfaceProvider).ring(trigger, actions: const []);
+    } catch (error) {
+      return TestAlertFailure('$error');
+    }
+    return const TestAlertFired();
   }
 }
+
+/// The ONE test-alert entry point every surface (Settings button, tray menu,
+/// onboarding wizard) shares: fires the alert and reports the outcome on the
+/// root [ScaffoldMessenger], so every attempt either rings or tells the user
+/// exactly why not. Works without a [BuildContext] (the tray path) because
+/// the messenger is reached through [scaffoldMessengerKeyProvider].
+Future<void> runTestAlertWithFeedback(Ref ref) async {
+  final outcome = await ref.read(testAlertControllerProvider.notifier).fire();
+  final messenger = ref.read(scaffoldMessengerKeyProvider).currentState;
+  switch (outcome) {
+    case TestAlertFired():
+      await _confirmTestAlertFired(ref, messenger);
+    case TestAlertFailure(:final reason):
+      messenger?.showSnackBar(
+        SnackBar(content: Text('Could not start Test Alert: $reason')),
+      );
+  }
+}
+
+/// Confirms the fired test alert on the root messenger and, on macOS, posts
+/// one immediate Notification Center banner alongside it when the permission
+/// is granted. The banner is strictly additional: a denied permission warns
+/// with an "Open Settings" action but never suppresses the full-screen
+/// alert, which has already rung by the time this runs.
+Future<void> _confirmTestAlertFired(
+  Ref ref,
+  ScaffoldMessengerState? messenger,
+) async {
+  const confirmation = 'Test alert is ringing - acknowledge to stop';
+  final gateway = ref.read(notificationGatewayProvider);
+  if (gateway == null) {
+    messenger?.showSnackBar(const SnackBar(content: Text(confirmation)));
+    return;
+  }
+  switch (await gateway.checkPermission()) {
+    case NotificationPermission.granted:
+      try {
+        await gateway.showTestNotification(
+          title: 'Attention Copilot',
+          body: confirmation,
+        );
+      } catch (error) {
+        debugPrint('test notification failed: $error');
+      }
+      messenger?.showSnackBar(const SnackBar(content: Text(confirmation)));
+    case NotificationPermission.denied:
+      messenger?.showSnackBar(
+        SnackBar(
+          content: const Text(
+            '$confirmation. Notifications are denied - enable them in '
+            'System Settings to also get a banner.',
+          ),
+          action: SnackBarAction(
+            label: 'Open Settings',
+            onPressed: () => unawaited(gateway.openSettings()),
+          ),
+        ),
+      );
+    case NotificationPermission.notDetermined ||
+          NotificationPermission.unknown:
+      // Never prompt here: the deferred permission request lives in
+      // Settings. The full-screen alert is the alarm; the banner is extra.
+      messenger?.showSnackBar(const SnackBar(content: Text(confirmation)));
+  }
+}
+
+/// The shared test-alert entry point as a provider, so call sites holding a
+/// [WidgetRef] (Settings, the wizard) reach the exact same code path as the
+/// tray.
+final testAlertRunnerProvider = Provider<Future<void> Function()>(
+  (ref) => () => runTestAlertWithFeedback(ref),
+);
+
+/// Routes acknowledgement of the currently ringing alert to the only path
+/// that can end it: the test alert never entered the engine, so it stops at
+/// the surface directly; every real alert goes through the engine, the only
+/// path that ends a meeting alert.
+final acknowledgeRingingAlarmProvider = Provider<void Function(String alarmId)>(
+  (ref) => (alarmId) {
+    if (alarmId == TestAlertController.testAlertAlarmId) {
+      ref.read(alertSurfaceProvider).stop(alarmId);
+      return;
+    }
+    ref.read(alertEngineProvider).value?.acknowledge(alarmId);
+  },
+);
 
 /// Adapter from the data-model occurrence to the engine's minimal view.
 class _AlertOccurrenceAdapter implements AlertOccurrence {
@@ -1045,33 +1225,6 @@ class _AlertOccurrenceAdapter implements AlertOccurrence {
   bool get hasJoinAction => occurrence.joinInfo != null;
 }
 
-/// The synthetic occurrence behind the test alert.
-class _TestAlertOccurrence implements AlertOccurrence {
-  const _TestAlertOccurrence({required this.start, required this.end});
-
-  final DateTime start;
-  final DateTime end;
-
-  static const List<AlertLeadTime> _leadTimes = [
-    AlertLeadTime(Duration.zero, _urgentProfile),
-  ];
-
-  @override
-  String get id => 'test-alert';
-
-  @override
-  DateTime get startUtc => start;
-
-  @override
-  DateTime get endUtc => end;
-
-  @override
-  List<AlertLeadTime>? get leadTimesOverride => _leadTimes;
-
-  @override
-  bool get hasJoinAction => false;
-}
-
 // ---------------------------------------------------------------------------
 // Onboarding actions
 // ---------------------------------------------------------------------------
@@ -1082,9 +1235,86 @@ final onboardingControllerProvider =
     NotifierProvider<OnboardingController, void>(OnboardingController.new);
 
 /// Executes the wizard and settings connect flows.
-class OnboardingController extends Notifier<void> {
+class OnboardingController extends Notifier<void> with WidgetsBindingObserver {
   @override
-  void build() {}
+  void build() {
+    WidgetsBinding.instance.addObserver(this);
+    ref.onDispose(() => WidgetsBinding.instance.removeObserver(this));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && appIsMacOS) {
+      unawaited(refreshEventKitPermission());
+      unawaited(refreshNotificationPermission());
+    }
+  }
+
+  /// Enables EventKit only after macOS confirms full calendar access. Every
+  /// other result, including an unchanged `notDetermined` on macOS < 14,
+  /// leaves the source disabled and refreshes the reactive posture.
+  Future<bool> enableMacCalendars() async {
+    var granted = false;
+    try {
+      final registry = await ref.read(registryProvider.future);
+      final source = registry.lookup(eventKitSourceId);
+      if (source is EventKitSource) {
+        granted = await source.checkAuthorization() ==
+                EventKitAuthorization.granted ||
+            await source.requestFullAccess();
+      }
+    } catch (error) {
+      debugPrint('macOS calendar permission request failed: $error');
+    }
+
+    final extras = await ref.read(settingsExtrasProvider.future);
+    await ref
+        .read(settingsExtrasProvider.notifier)
+        .save(extras.copyWith(macCalendarsEnabled: granted));
+    ref.read(registryRevisionProvider.notifier).bump();
+    return granted;
+  }
+
+  /// Re-probes EventKit after returning from System Settings. A changed
+  /// posture rebuilds the registry; a fresh grant also enables the source.
+  Future<void> refreshEventKitPermission() async {
+    try {
+      final registry = await ref.read(registryProvider.future);
+      final source = registry.lookup(eventKitSourceId);
+      if (source is! EventKitSource) {
+        return;
+      }
+      final previousPosture = ref.read(eventKitPermissionPostureProvider).value ??
+          source.permissionPosture;
+      final authorization = await source.checkAuthorization();
+      final nextPosture = source.permissionPosture;
+      final granted = authorization == EventKitAuthorization.granted;
+      final enabled =
+          (await ref.read(settingsExtrasProvider.future)).macCalendarsEnabled;
+      if (previousPosture == nextPosture && granted == enabled) {
+        return;
+      }
+      if (granted != enabled) {
+        final extras = await ref.read(settingsExtrasProvider.future);
+        await ref
+            .read(settingsExtrasProvider.notifier)
+            .save(extras.copyWith(macCalendarsEnabled: granted));
+      }
+      ref.read(registryRevisionProvider.notifier).bump();
+    } catch (error) {
+      debugPrint('macOS calendar permission refresh failed: $error');
+    }
+  }
+
+  /// Re-probes the notification permission after returning from System
+  /// Settings. Passive: the probe never shows the OS prompt.
+  Future<void> refreshNotificationPermission() async {
+    if (!appIsMacOS) {
+      return;
+    }
+    ref.invalidate(notificationPermissionProvider);
+    await ref.read(notificationPermissionProvider.future);
+  }
 
   /// Stores the Google client id and runs the interactive OAuth flow
   /// (desktop only — on Android, Google calendars arrive via
@@ -1115,10 +1345,10 @@ class OnboardingController extends Notifier<void> {
   /// and re-registers the source.
   Future<void> addIcsUrl(String url) async {
     await ref.read(secretStoreProvider).saveIcsBearerUrl(url);
-    final extras = ref.read(settingsExtrasProvider);
-    ref
+    final extras = await ref.read(settingsExtrasProvider.future);
+    await ref
         .read(settingsExtrasProvider.notifier)
-        .update(extras.copyWith(icsUrl: url));
+        .save(extras.copyWith(icsUrl: url));
     ref.read(registryRevisionProvider.notifier).bump();
   }
 
@@ -1126,11 +1356,13 @@ class OnboardingController extends Notifier<void> {
   /// start).
   Future<void> requestPermission(String sourceId) async {
     try {
+      if (sourceId == eventKitSourceId) {
+        await enableMacCalendars();
+        return;
+      }
       final registry = await ref.read(registryProvider.future);
       final source = registry.lookup(sourceId);
-      if (source is EventKitSource) {
-        await source.requestFullAccess();
-      } else if (source is CalendarContractSource) {
+      if (source is CalendarContractSource) {
         await source.requestPermission();
       }
     } catch (error) {
@@ -1159,9 +1391,6 @@ class OnboardingController extends Notifier<void> {
   Future<void> finish() async {
     ref.read(registryRevisionProvider.notifier).bump();
   }
-
-  /// Sends the end-to-end test alert.
-  Future<void> testAlert() => ref.read(testAlertControllerProvider.notifier).fire();
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,6 +1564,16 @@ class HomeRouter extends ConsumerWidget {
           clock: ref.read(clockProvider),
           timezone: timezoneReady,
           onJoinMeeting: ref.read(openUrlProvider),
+          onGrantCalendarAccess: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .requestPermission(sourceId),
+          ),
+          onOpenCalendarSettings: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .openSystemSettings(sourceId),
+          ),
         ),
         data: (state) => AgendaScreen(
           occurrences: state.occurrences,
@@ -1346,6 +1585,16 @@ class HomeRouter extends ConsumerWidget {
           clock: ref.read(clockProvider),
           timezone: timezoneReady,
           onJoinMeeting: ref.read(openUrlProvider),
+          onGrantCalendarAccess: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .requestPermission(sourceId),
+          ),
+          onOpenCalendarSettings: (sourceId) => unawaited(
+            ref
+                .read(onboardingControllerProvider.notifier)
+                .openSystemSettings(sourceId),
+          ),
         ),
       ),
     );
@@ -1354,7 +1603,7 @@ class HomeRouter extends ConsumerWidget {
   Widget _buildWizard(WidgetRef ref, List<WizardCalendarSource> sources) {
     return OnboardingWizard(
       sources: sources,
-      onTestAlert: () => ref.read(onboardingControllerProvider.notifier).testAlert(),
+      onTestAlert: () => ref.read(testAlertRunnerProvider)(),
       onFinish: () => ref.read(onboardingControllerProvider.notifier).finish(),
       onConnectGoogle: (clientId) => unawaited(
         ref.read(onboardingControllerProvider.notifier).connectGoogle(clientId),
@@ -1395,29 +1644,171 @@ class SettingsRoute extends ConsumerWidget {
       body: settings.when(
         loading: () => const Center(child: CircularProgressIndicator()),
         error: (error, _) => Center(child: Text('Failed to load settings: $error')),
-        data: (value) => SettingsScreen(
-          settings: value,
-          onSettingsChanged: (next) => unawaited(
-            ref.read(settingsProvider.notifier).save(next),
-          ),
-          extras: extras,
-          onExtrasChanged: (next) {
-            ref.read(settingsExtrasProvider.notifier).update(next);
-            unawaited(_applyExtras(ref, next));
-          },
-          onTestAlert: () =>
-              unawaited(ref.read(testAlertControllerProvider.notifier).fire()),
-          onGoogleConnect: (clientId) =>
-              unawaited(onboarding.connectGoogle(clientId)),
-          onGoogleDisconnect: () => unawaited(_disconnectGoogle(ref)),
-          onIcsConnect: (url) => unawaited(onboarding.addIcsUrl(url)),
-          onIcsDisconnect: () => unawaited(_disconnectIcs(ref)),
-          onOpenDiagnostics: () => unawaited(
-            Navigator.of(context).pushNamed(DiagnosticsRoute.path),
+        data: (value) => extras.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (error, _) =>
+              Center(child: Text('Failed to load settings: $error')),
+          data: (currentExtras) => SettingsScreen(
+            settings: value,
+            onSettingsChanged: (next) => unawaited(
+              ref.read(settingsProvider.notifier).save(next),
+            ),
+            extras: currentExtras,
+            onExtrasChanged: (next) {
+              if (next.macCalendarsEnabled &&
+                  !currentExtras.macCalendarsEnabled) {
+                unawaited(_enableMacCalendars(context, ref, onboarding));
+                return;
+              }
+              unawaited(
+                ref.read(settingsExtrasProvider.notifier).save(next),
+              );
+              unawaited(_applyExtras(ref, next));
+            },
+            onTestAlert: () => unawaited(ref.read(testAlertRunnerProvider)()),
+            onPreviewAudio: (sourceId) =>
+                unawaited(_previewAudio(context, sourceId)),
+            onGoogleConnect: (clientId) =>
+                unawaited(onboarding.connectGoogle(clientId)),
+            onGoogleDisconnect: () => unawaited(_disconnectGoogle(ref)),
+            onIcsConnect: (url) => unawaited(onboarding.addIcsUrl(url)),
+            onIcsDisconnect: () => unawaited(_disconnectIcs(ref)),
+            onOpenDiagnostics: () => unawaited(
+              Navigator.of(context).pushNamed(DiagnosticsRoute.path),
+            ),
+            notificationPermission:
+                ref.watch(notificationPermissionProvider).value,
+            onRequestNotifications: () =>
+                unawaited(_requestNotifications(context, ref)),
+            onOpenNotificationSettings: () =>
+                unawaited(_openNotificationSettings(ref)),
           ),
         ),
       ),
     );
+  }
+
+  Future<void> _previewAudio(BuildContext context, String sourceId) async {
+    final outcome = await previewAudio(
+      sourceId: sourceId,
+      playSystemSound: () => SystemSound.play(SystemSoundType.alert),
+    );
+    if (!context.mounted) return;
+
+    switch (outcome) {
+      case AudioPreviewSuccess():
+        break;
+      case AudioPreviewFailure(:final reason):
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Audio preview failed: $reason')),
+        );
+        break;
+    }
+  }
+
+  /// Enables the macOS calendar source request-first. Every non-grant leaves
+  /// the switch off and shows a SnackBar; a denial adds an "Open Settings"
+  /// action that opens the Calendars privacy pane.
+  Future<void> _enableMacCalendars(
+    BuildContext context,
+    WidgetRef ref,
+    OnboardingController onboarding,
+  ) async {
+    final granted = await onboarding.enableMacCalendars();
+    if (granted || !context.mounted) {
+      return;
+    }
+
+    SourcePermissionPosture? posture;
+    try {
+      posture = await ref.read(eventKitPermissionPostureProvider.future);
+    } catch (error) {
+      debugPrint('macOS calendar posture refresh failed: $error');
+    }
+    if (!context.mounted) {
+      return;
+    }
+
+    final message = switch (posture) {
+      SourcePermissionPosture.denied =>
+          'Calendar access is denied. Allow it in System Settings.',
+      SourcePermissionPosture.restricted =>
+          'Calendar access is restricted by macOS.',
+      SourcePermissionPosture.writeOnly => 'Calendar read access is required.',
+      SourcePermissionPosture.notDetermined =>
+          'Calendar access was not granted.',
+      SourcePermissionPosture.unsupported =>
+          'The macOS full-access prompt is unavailable on this system.',
+      null => 'Calendar access could not be enabled.',
+    };
+    final canOpenSettings = switch (posture) {
+      SourcePermissionPosture.denied ||
+      SourcePermissionPosture.restricted ||
+      SourcePermissionPosture.writeOnly =>
+        true,
+      SourcePermissionPosture.notDetermined ||
+      SourcePermissionPosture.unsupported ||
+      null =>
+        false,
+    };
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        action: canOpenSettings
+            ? SnackBarAction(
+                label: 'Open Settings',
+                onPressed: () => unawaited(
+                  onboarding.openSystemSettings(eventKitSourceId),
+                ),
+              )
+            : null,
+      ),
+    );
+  }
+
+  /// The deferred in-context notification permission request (never at app
+  /// launch). Mirrors the calendar denial flow: every non-grant leaves a
+  /// SnackBar, a denial adds an "Open Settings" action.
+  Future<void> _requestNotifications(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final gateway = ref.read(notificationGatewayProvider);
+    if (gateway == null) {
+      return;
+    }
+    final outcome = await gateway.requestPermission();
+    await ref
+        .read(onboardingControllerProvider.notifier)
+        .refreshNotificationPermission();
+    if (!context.mounted) {
+      return;
+    }
+    switch (outcome) {
+      case NotificationPermissionGranted():
+        break;
+      case NotificationPermissionDenied():
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content:
+                const Text('Notifications are denied. Allow them in System Settings.'),
+            action: SnackBarAction(
+              label: 'Open Settings',
+              onPressed: () => unawaited(gateway.openSettings()),
+            ),
+          ),
+        );
+      case NotificationPermissionRequestFailed(:final reason):
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not request notification permission: $reason'),
+          ),
+        );
+    }
+  }
+
+  Future<void> _openNotificationSettings(WidgetRef ref) async {
+    await ref.read(notificationGatewayProvider)?.openSettings();
   }
 
   /// Applies the tray/autostart extras to the OS after a settings change.
@@ -1490,6 +1881,112 @@ class DiagnosticsRoute extends ConsumerWidget {
 }
 
 // ---------------------------------------------------------------------------
+// Alert failure listener
+// ---------------------------------------------------------------------------
+
+/// Surfaces asynchronous alert failures (window/audio) as SnackBars on the
+/// root messenger, so a failure after the ring never stays silent. Mounted
+/// once at the app root; shows each reported failure exactly once.
+class AlertFailureSnackBarListener extends ConsumerStatefulWidget {
+  const AlertFailureSnackBarListener({super.key, required this.child});
+
+  /// The app content.
+  final Widget child;
+
+  @override
+  ConsumerState<AlertFailureSnackBarListener> createState() =>
+      _AlertFailureSnackBarListenerState();
+}
+
+class _AlertFailureSnackBarListenerState
+    extends ConsumerState<AlertFailureSnackBarListener> {
+  LoggingAlertFailureReporter? _reporter;
+  int _shownCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _reporter = ref.read(alertFailureReporterProvider);
+    _reporter!.addListener(_showNewFailures);
+  }
+
+  @override
+  void dispose() {
+    _reporter?.removeListener(_showNewFailures);
+    super.dispose();
+  }
+
+  void _showNewFailures() {
+    final failures = _reporter!.failures;
+    if (failures.length <= _shownCount) {
+      return;
+    }
+    final newFailures = failures.sublist(_shownCount);
+    _shownCount = failures.length;
+    final messenger = ref.read(scaffoldMessengerKeyProvider).currentState;
+    if (messenger == null) {
+      return;
+    }
+    for (final failure in newFailures) {
+      messenger.showSnackBar(
+        SnackBar(
+          content:
+              Text('Alert failed: ${failure.message ?? failure.reason.name}'),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+// ---------------------------------------------------------------------------
+// Desktop ringing host (main window)
+// ---------------------------------------------------------------------------
+
+/// The desktop ringing host: while an alert rings, the single managed window
+/// shows the acknowledgement-gated [RingingAlertView] instead of the
+/// navigator content.
+///
+/// The window flags (always-on-top, fullscreen, close lock) are applied and
+/// restored by [DesktopAlertSurface]; this widget only decides what the
+/// window renders. Acknowledgement goes to the engine — the only path that
+/// ends an alert — whose `stop` clears [ringingAlarmProvider], unmounting
+/// the view and revealing the agenda again.
+class DesktopRingingHost extends ConsumerWidget {
+  const DesktopRingingHost({super.key, required this.child});
+
+  /// The normal navigator content, shown while nothing is ringing.
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final alarm = ref.watch(ringingAlarmProvider);
+    if (!appIsDesktop || alarm == null) {
+      return child ?? const SizedBox.shrink();
+    }
+    // The Scaffold keeps a root-messenger scaffold registered while the
+    // ringing view replaces the navigator content, so the test-alert
+    // confirmation and asynchronous failure SnackBars still have somewhere
+    // to show. It is transparent: the view paints its own surface.
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: RingingAlertView(
+        title: alarm.title,
+        startUtc: alarm.startUtc,
+        nowUtc: ref.watch(clockProvider)(),
+        joinInfo: alarm.joinInfo,
+        accent: alarm.accent,
+        onAcknowledgement: (action) {
+          ref.read(acknowledgeRingingAlarmProvider)(alarm.alarmId);
+        },
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Android ringing surface (AlertActivity)
 // ---------------------------------------------------------------------------
 
@@ -1519,10 +2016,7 @@ class RingingAlertActivityRoot extends ConsumerWidget {
               joinInfo: alarm.joinInfo,
               accent: alarm.accent,
               onAcknowledgement: (action) {
-                ref
-                    .watch(alertEngineProvider)
-                    .value
-                    ?.acknowledge(alarm.alarmId);
+                ref.read(acknowledgeRingingAlarmProvider)(alarm.alarmId);
               },
             ),
     );

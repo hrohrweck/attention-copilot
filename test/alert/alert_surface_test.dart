@@ -1,7 +1,12 @@
 import 'dart:async';
 
+import 'package:attention_copilot/alert/alert_operation_report.dart';
 import 'package:attention_copilot/alert/alert_surface.dart';
 import 'package:attention_copilot/domain/alert_policy.dart';
+import 'package:attention_copilot/domain/models/calendar_event.dart';
+import 'package:attention_copilot/domain/models/calendar_source_id.dart';
+import 'package:attention_copilot/domain/models/event_occurrence.dart';
+import 'package:attention_copilot/domain/models/meeting_join_info.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Recording fake of the low-level window/audio seam. [DesktopAlertSurface]
@@ -13,6 +18,19 @@ class FakeAlertPlatformDriver implements AlertPlatformDriver {
       : displays = displays ?? [const AlertDisplay(id: 'd0', name: 'Main')];
 
   final List<AlertDisplay> displays;
+
+  Object? listDisplaysError;
+  Object? createWindowError;
+  Object? showWindowError;
+  Object? focusWindowError;
+  Object? setAlwaysOnTopError;
+  Object? setFullScreenError;
+  Object? setPreventCloseError;
+  Object? setAccentError;
+  Object? closeWindowError;
+  Object? playAudioError;
+  Object? setAudioVolumeError;
+  Object? stopAudioError;
 
   /// Every window handle handed out, in creation order.
   final List<AlertWindowHandle> windows = [];
@@ -50,11 +68,15 @@ class FakeAlertPlatformDriver implements AlertPlatformDriver {
   Stream<void> get audioCycleCompleted => _audioCompleted.stream;
 
   @override
-  Future<List<AlertDisplay>> listDisplays() async => displays;
+  Future<List<AlertDisplay>> listDisplays() async {
+    _throwIfFailed(listDisplaysError);
+    return displays;
+  }
 
   @override
   Future<AlertWindowHandle> createWindow(AlertDisplay display) async {
     createdDisplays.add(display.id);
+    _throwIfFailed(createWindowError);
     final window = AlertWindowHandle(
       id: 'w${_windowSeq++}',
       displayId: display.id,
@@ -66,56 +88,70 @@ class FakeAlertPlatformDriver implements AlertPlatformDriver {
   @override
   Future<void> showWindow(AlertWindowHandle window) async {
     windowOps.add((window, 'show'));
+    _throwIfFailed(showWindowError);
   }
 
   @override
   Future<void> focusWindow(AlertWindowHandle window) async {
     windowOps.add((window, 'focus'));
+    _throwIfFailed(focusWindowError);
   }
 
   @override
   Future<void> setAlwaysOnTop(AlertWindowHandle window, bool value) async {
     windowOps.add((window, 'top:$value'));
+    _throwIfFailed(setAlwaysOnTopError);
   }
 
   @override
   Future<void> setFullScreen(AlertWindowHandle window, bool value) async {
     windowOps.add((window, 'fullscreen:$value'));
+    _throwIfFailed(setFullScreenError);
   }
 
   @override
   Future<void> setPreventClose(AlertWindowHandle window, bool value) async {
     windowOps.add((window, 'preventClose:$value'));
+    _throwIfFailed(setPreventCloseError);
   }
 
   @override
   Future<void> setAccent(AlertWindowHandle window, String accent) async {
     windowOps.add((window, 'accent:$accent'));
+    _throwIfFailed(setAccentError);
   }
 
   @override
   Future<void> closeWindow(AlertWindowHandle window) async {
     windowOps.add((window, 'close'));
+    _throwIfFailed(closeWindowError);
   }
 
   @override
   Future<void> playAudio(String audioId, {required double volume}) async {
     played.add(audioId);
     playedVolumes.add(volume);
+    _throwIfFailed(playAudioError);
   }
 
   @override
   Future<void> setAudioVolume(double volume) async {
     setVolumes.add(volume);
+    _throwIfFailed(setAudioVolumeError);
   }
 
   @override
   Future<void> stopAudio() async {
     stopAudioCalls++;
+    _throwIfFailed(stopAudioError);
   }
 
   @override
   Future<void> dispose() async {}
+
+  void _throwIfFailed(Object? error) {
+    if (error != null) throw error;
+  }
 
   /// Simulates the user pressing the OS close button on [window].
   void emitCloseRequest(AlertWindowHandle window) {
@@ -163,6 +199,18 @@ EscalationStep step(EscalationAction action, {Duration? repeatEvery}) =>
 
 /// Flushes the surface's fire-and-forget driver futures.
 Future<void> flush() => pumpEventQueue();
+
+void expectSingleFailure(
+  LoggingAlertFailureReporter reporter,
+  AlarmFailureReason reason,
+  String alarmId,
+) {
+  expect(reporter.failures, hasLength(1));
+  final failure = reporter.failures.single;
+  expect(failure.reason, reason);
+  expect(failure.alarmId, alarmId);
+  expect(failure.message, isNotNull);
+}
 
 void main() {
   group('DesktopAlertSurface.ring', () {
@@ -403,18 +451,28 @@ void main() {
       expect(driver.stopAudioCalls, 1);
     });
 
-    test('stop unlocks close and closes the windows', () async {
+    test('stop restores the window to normal and never closes it', () async {
       final driver = FakeAlertPlatformDriver();
       final surface = DesktopAlertSurface(driver: driver);
       surface.ring(trigger('a1'), actions: const [AcknowledgementAction.dismiss]);
       await flush();
       final window = driver.windows.single;
+      final opsBefore = driver.windowOps.length;
 
       surface.stop('a1');
       await flush();
 
-      expect(driver.opsFor(window), contains('preventClose:false'));
-      expect(driver.opsFor(window).last, 'close');
+      // The window is never closed to end an alert: the close lock is freed,
+      // always-on-top and fullscreen are dropped, and the window is re-shown
+      // and focused so the host (the agenda) is what the user sees.
+      expect(driver.opsFor(window), isNot(contains('close')));
+      expect(driver.windowOps.sublist(opsBefore), [
+        (window, 'preventClose:false'),
+        (window, 'top:false'),
+        (window, 'fullscreen:false'),
+        (window, 'show'),
+        (window, 'focus'),
+      ]);
     });
 
     test('stopping one of two ringing alarms restarts the other one', () async {
@@ -434,6 +492,116 @@ void main() {
       expect(driver.played.last, 'alarm');
       expect(surface.isRinging('a1'), isTrue);
       expect(surface.isRinging('a2'), isFalse);
+    });
+  });
+
+  group('DesktopAlertSurface host callbacks', () {
+    EventOccurrence occurrenceFor(String occurrenceId) => EventOccurrence(
+          id: occurrenceId,
+          event: const CalendarEvent(
+            id: 'evt-a1',
+            title: 'Design review',
+            joinInfo: MeetingJoinInfo(url: 'https://meet.example.com/review'),
+          ),
+          source: const CalendarSourceId(
+            id: 'fake:agenda',
+            displayName: 'Fake agenda',
+          ),
+          startUtc: DateTime.utc(2026, 9, 17, 10, 5),
+          endUtc: DateTime.utc(2026, 9, 17, 11, 0),
+        );
+
+    test('ring publishes the alarm built from the matching occurrence',
+        () async {
+      final driver = FakeAlertPlatformDriver();
+      final rungAlarms = <RingingAlarm>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        occurrences: () => [occurrenceFor('occ-a1')],
+        onRing: rungAlarms.add,
+      );
+
+      surface.ring(trigger('a1', accent: 'orange'), actions: const []);
+      await flush();
+
+      expect(rungAlarms, hasLength(1));
+      final alarm = rungAlarms.single;
+      expect(alarm.alarmId, 'a1');
+      expect(alarm.occurrenceId, 'occ-a1');
+      expect(alarm.title, 'Design review');
+      expect(alarm.startUtc, DateTime.utc(2026, 9, 17, 10, 5));
+      expect(alarm.accent, 'orange');
+      expect(alarm.joinInfo?.url, 'https://meet.example.com/review');
+    });
+
+    test('ring falls back to the generic title when no occurrence matches',
+        () async {
+      final driver = FakeAlertPlatformDriver();
+      final rungAlarms = <RingingAlarm>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        occurrences: () => const [],
+        onRing: rungAlarms.add,
+      );
+
+      final t = trigger('a1', accent: 'red');
+      surface.ring(t, actions: const []);
+      await flush();
+
+      expect(rungAlarms, hasLength(1));
+      final alarm = rungAlarms.single;
+      expect(alarm.alarmId, 'a1');
+      expect(alarm.title, 'Meeting alert');
+      expect(alarm.startUtc, t.instant);
+      expect(alarm.accent, 'red');
+      expect(alarm.joinInfo, isNull);
+    });
+
+    test('stop invokes onStop with the alarm id', () async {
+      final driver = FakeAlertPlatformDriver();
+      final stoppedIds = <String>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        onStop: stoppedIds.add,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+
+      surface.stop('a1');
+      await flush();
+
+      expect(stoppedIds, ['a1']);
+    });
+
+    test('a close request while ringing re-raises and never acknowledges',
+        () async {
+      final driver = FakeAlertPlatformDriver();
+      final stoppedIds = <String>[];
+      final handled = <String>[];
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        onStop: stoppedIds.add,
+      );
+      surface.setOnAcknowledgement(handled.add);
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      final window = driver.windows.single;
+      final opsBefore = driver.windowOps.length;
+
+      driver.emitCloseRequest(window);
+      await flush();
+
+      // The window is re-raised (close prevention re-armed, shown, topmost,
+      // focused) and the alert keeps ringing: no acknowledgement, no stop.
+      expect(driver.windowOps.sublist(opsBefore), [
+        (window, 'preventClose:true'),
+        (window, 'show'),
+        (window, 'top:true'),
+        (window, 'focus'),
+      ]);
+      expect(handled, isEmpty);
+      expect(stoppedIds, isEmpty);
+      expect(surface.isRinging('a1'), isTrue);
     });
   });
 
@@ -579,6 +747,219 @@ void main() {
       await flush();
       expect(driver.played, ['alarm'],
           reason: 'the engine re-triggers the cycle via repeatAudioCycle');
+    });
+  });
+
+  group('DesktopAlertSurface failure reporting', () {
+    test('ring reports a window creation failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      driver.createWindowError = StateError('window creation failed');
+
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+
+      expectSingleFailure(
+        reporter,
+        AlarmFailureReason.windowUnavailable,
+        'a1',
+      );
+      expect(
+        reporter.failures.single.message,
+        contains('window creation failed'),
+      );
+    });
+
+    test('ring reports an audio start failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      driver.playAudioError = StateError('audio start failed');
+
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+
+      expectSingleFailure(reporter, AlarmFailureReason.audioUnavailable, 'a1');
+      expect(reporter.failures.single.message, contains('audio start failed'));
+    });
+
+    test('escalation reports an audio restart failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.playAudioError = StateError('audio restart failed');
+
+      surface.escalate('a1', step(EscalationAction.repeatAudioCycle));
+      await flush();
+
+      expectSingleFailure(reporter, AlarmFailureReason.audioUnavailable, 'a1');
+      expect(
+        reporter.failures.single.message,
+        contains('audio restart failed'),
+      );
+    });
+
+    test('escalation reports a window re-raise failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.showWindowError = StateError('window re-raise failed');
+
+      surface.escalate('a1', step(EscalationAction.reRaiseWindow));
+      await flush();
+
+      expectSingleFailure(
+        reporter,
+        AlarmFailureReason.windowUnavailable,
+        'a1',
+      );
+      expect(
+        reporter.failures.single.message,
+        contains('window re-raise failed'),
+      );
+    });
+
+    test('escalation reports a volume change failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.setAudioVolumeError = StateError('volume change failed');
+
+      surface.escalate('a1', step(EscalationAction.raiseVolume));
+      await flush();
+
+      expectSingleFailure(reporter, AlarmFailureReason.audioUnavailable, 'a1');
+      expect(reporter.failures.single.message, contains('volume change failed'));
+    });
+
+    test('escalation reports an accent change failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.setAccentError = StateError('accent change failed');
+
+      surface.escalate('a1', step(EscalationAction.changeAccent));
+      await flush();
+
+      expectSingleFailure(
+        reporter,
+        AlarmFailureReason.windowUnavailable,
+        'a1',
+      );
+      expect(reporter.failures.single.message, contains('accent change failed'));
+    });
+
+    test('stop reports each window restore failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.setPreventCloseError = StateError('prevent close reset failed');
+      driver.showWindowError = StateError('window show failed');
+
+      surface.stop('a1');
+      await flush();
+
+      expect(reporter.failures, hasLength(2));
+      for (final failure in reporter.failures) {
+        expect(failure.reason, AlarmFailureReason.windowUnavailable);
+        expect(failure.alarmId, 'a1');
+      }
+      final messages = reporter.failures.map((failure) => failure.message).join();
+      expect(messages, contains('prevent close reset failed'));
+      expect(messages, contains('window show failed'));
+    });
+
+    test('stop reports an audio stop failure exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.stopAudioError = StateError('audio stop failed');
+
+      surface.stop('a1');
+      await flush();
+
+      expectSingleFailure(reporter, AlarmFailureReason.audioUnavailable, 'a1');
+      expect(reporter.failures.single.message, contains('audio stop failed'));
+    });
+
+    test('close-request re-raise failure is contained and reported', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.showWindowError = StateError('close-request re-raise failed');
+
+      driver.emitCloseRequest(driver.windows.single);
+      await flush();
+
+      expectSingleFailure(
+        reporter,
+        AlarmFailureReason.windowUnavailable,
+        'a1',
+      );
+      expect(
+        reporter.failures.single.message,
+        contains('close-request re-raise failed'),
+      );
+    });
+
+    test('audio replay failure is contained and reported exactly once', () async {
+      final driver = FakeAlertPlatformDriver();
+      final reporter = LoggingAlertFailureReporter();
+      final surface = DesktopAlertSurface(
+        driver: driver,
+        failureReporter: reporter,
+      );
+      surface.ring(trigger('a1'), actions: const []);
+      await flush();
+      driver.playAudioError = StateError('audio replay failed');
+
+      driver.emitAudioCompleted();
+      await flush();
+
+      expectSingleFailure(reporter, AlarmFailureReason.audioUnavailable, 'a1');
+      expect(reporter.failures.single.message, contains('audio replay failed'));
     });
   });
 

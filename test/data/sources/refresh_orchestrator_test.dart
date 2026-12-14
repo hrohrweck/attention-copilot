@@ -520,6 +520,41 @@ void main() {
       expect(orchestrator.consecutiveFailures('a'), 0);
       expect(orchestrator.nextRetryAllowedAt('a'), isNull);
     });
+
+    for (final posture in SourcePermissionPosture.values) {
+      test('a fetch failure preserves the ${posture.name} posture', () async {
+        final a = FakeCalendarSource(id: 'a')
+          ..thrownError = SourcePermissionDeniedException(
+            'permission diagnostic',
+            posture,
+          );
+        final orchestrator = buildOrchestrator([a]);
+
+        final result = await orchestrator.refresh();
+
+        final status = result.statuses['a']!;
+        expect(status.isPermissionDenied, isTrue);
+        expect(status.permissionPosture, posture);
+        expect(status.reason, 'permission diagnostic');
+      });
+    }
+
+    for (final posture in [
+      SourcePermissionPosture.denied,
+      SourcePermissionPosture.restricted,
+    ]) {
+      test('a pre-fetch denial preserves the ${posture.name} posture',
+          () async {
+        final a = _DeniedPostureSource(id: 'a', posture: posture);
+        final orchestrator = buildOrchestrator([a]);
+
+        final result = await orchestrator.refresh();
+
+        expect(a.fetchCount, 0);
+        expect(result.statuses['a']!.isPermissionDenied, isTrue);
+        expect(result.statuses['a']!.permissionPosture, posture);
+      });
+    }
   });
 
   group('cursors', () {
@@ -603,3 +638,13 @@ void main() {
 }
 
 double _zeroJitter() => 0;
+
+class _DeniedPostureSource extends FakeCalendarSource {
+  _DeniedPostureSource({required super.id, required this.posture})
+      : super(permission: SourcePermissionState.denied);
+
+  final SourcePermissionPosture posture;
+
+  @override
+  SourcePermissionPosture get permissionPosture => posture;
+}

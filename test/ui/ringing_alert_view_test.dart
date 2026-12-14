@@ -49,6 +49,21 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('renders the accent colour on the alert icon', (tester) async {
+    await tester.pumpWidget(host(RingingAlertView(
+      title: 'Standup',
+      startUtc: startUtc,
+      nowUtc: startUtc.subtract(const Duration(minutes: 5)),
+      accent: 'red',
+      onAcknowledgement: (_) {},
+    )));
+
+    final icon = tester.widget<Icon>(find.byIcon(Icons.alarm_on));
+    expect(icon.color, Colors.red.shade700);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('shows "in progress" once the meeting has started',
       (tester) async {
     await tester.pumpWidget(host(RingingAlertView(

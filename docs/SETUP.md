@@ -16,12 +16,23 @@ platform degradations, see [Troubleshooting](TROUBLESHOOTING.md).
 2. The onboarding wizard opens. Enable the **macOS Calendar** source: macOS
    shows its own calendar-permission prompt. Grant **full access** (read is
    all the app uses; it never requests write access).
-3. Verify with **Test Alert** in Settings (or the tray menu).
+3. Verify with **Test Alert** in Settings (or the tray menu). The alert
+   rings immediately; only explicit acknowledgement stops it.
 
 Calendar permission lives in System Settings → Privacy & Security →
 Calendars. The app only asks when you enable the source — never at launch.
 macOS 14+ splits calendar access into read/write levels: the app needs the
 full-access (read) level, and macOS 12/13 grant paths behave as full access.
+If you denied the prompt, Settings and the agenda both offer **Open
+Settings**, which jumps straight to the Calendars pane; the app re-checks
+the grant as soon as you return.
+
+Notifications work the same way: the first Test Alert (or enabling the
+notification row in Settings) triggers macOS's notification prompt once.
+If you denied it, use **Open Settings** next to the row, or
+System Settings → Notifications → Attention Copilot, then fire another
+Test Alert — a granted banner appears even when the app is in the
+background. The full-screen alarm does not depend on this permission.
 
 ### Windows
 

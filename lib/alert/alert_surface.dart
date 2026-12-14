@@ -17,8 +17,11 @@ library;
 
 import 'dart:async';
 
+import 'package:attention_copilot/alert/alert_operation_report.dart';
 import 'package:attention_copilot/domain/alert_engine.dart';
 import 'package:attention_copilot/domain/alert_policy.dart';
+import 'package:attention_copilot/domain/models/event_occurrence.dart';
+import 'package:attention_copilot/domain/models/meeting_join_info.dart';
 
 /// One display as the alert surface sees it.
 final class AlertDisplay {
@@ -69,6 +72,26 @@ final class AlertWindowHandle {
 
   @override
   int get hashCode => Object.hash(id, displayId, managed);
+}
+
+/// One alert currently ringing, as presented by a ringing surface: the
+/// desktop main-window content or the Android `AlertActivity`.
+class RingingAlarm {
+  const RingingAlarm({
+    required this.alarmId,
+    required this.occurrenceId,
+    required this.startUtc,
+    required this.title,
+    required this.accent,
+    this.joinInfo,
+  });
+
+  final String alarmId;
+  final String occurrenceId;
+  final DateTime startUtc;
+  final String title;
+  final String accent;
+  final MeetingJoinInfo? joinInfo;
 }
 
 /// Low-level window/audio driver behind [DesktopAlertSurface].
@@ -152,14 +175,19 @@ abstract interface class AlertSurface implements AlertSurfacePort {
 ///   * `escalate` maps each [EscalationAction] onto window/audio behaviour
 ///     and keeps the escalation log;
 ///   * `stop` — reached only via acknowledgement — frees the close lock,
-///     closes the windows and stops the audio.
+///     restores the windows (topmost and fullscreen off, re-shown and
+///     focused — never closed) and stops the audio.
 class DesktopAlertSurface implements AlertSurface {
   DesktopAlertSurface({
     required this.driver,
     this.alertOnAllDisplays,
     this.volumeStep = 0.1,
     this.accentLadder = const ['amber', 'orange', 'red'],
-  }) {
+    this.occurrences,
+    this.onRing,
+    this.onStop,
+    AlertFailureReporter? failureReporter,
+  }) : failureReporter = failureReporter ?? LoggingAlertFailureReporter() {
     _closeSub = driver.windowCloseRequested.listen(_onWindowCloseRequested);
     _audioCompleteSub = driver.audioCycleCompleted.listen((_) {
       _onAudioCycleCompleted();
@@ -167,6 +195,9 @@ class DesktopAlertSurface implements AlertSurface {
   }
 
   final AlertPlatformDriver driver;
+
+  /// Receives one typed report for each failed asynchronous operation.
+  final AlertFailureReporter failureReporter;
 
   /// Whether to open an alert window on every attached display. Null (the
   /// default) means ON when 2+ displays exist — a single window on the
@@ -179,6 +210,17 @@ class DesktopAlertSurface implements AlertSurface {
   /// Accent intensities, weakest first; `changeAccent` walks this ladder and
   /// stays at the strongest.
   final List<String> accentLadder;
+
+  /// Looks up the agenda occurrence behind a trigger for the ringing
+  /// presentation. Null (or no match) falls back to the generic title.
+  final List<EventOccurrence> Function()? occurrences;
+
+  /// Called when an alert starts ringing, with everything the host UI needs
+  /// to present it.
+  final void Function(RingingAlarm alarm)? onRing;
+
+  /// Called when an alert stops (acknowledged), so the host UI can clear it.
+  final void Function(String alarmId)? onStop;
 
   final Set<String> _ringing = {};
   final Map<String, AlertTrigger> _triggerByAlarm = {};
@@ -210,8 +252,21 @@ class DesktopAlertSurface implements AlertSurface {
     _triggerByAlarm[alarmId] = trigger;
     _volumeByAlarm[alarmId] = profile.volume;
     _accentByAlarm[alarmId] = profile.accent;
-    unawaited(_openWindows(alarmId, profile: profile));
-    unawaited(_startAudio(alarmId));
+    onRing?.call(_ringingAlarmFor(trigger));
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.windowUnavailable,
+        () => _openWindows(alarmId, profile: profile),
+      ),
+    );
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.audioUnavailable,
+        () => _startAudio(alarmId),
+      ),
+    );
   }
 
   @override
@@ -223,25 +278,61 @@ class DesktopAlertSurface implements AlertSurface {
       case EscalationAction.repeatAudioCycle:
         // Restart the cycle from the top at the current (possibly escalated)
         // volume. The repeat cadence is the engine's `repeatEvery`.
-        unawaited(_startAudio(alarmId));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => _startAudio(alarmId),
+          ),
+        );
       case EscalationAction.raiseVolume:
         final current = _volumeByAlarm[alarmId] ?? 0.0;
         final next = current + volumeStep > 1.0 ? 1.0 : current + volumeStep;
         _volumeByAlarm[alarmId] = next;
-        unawaited(driver.setAudioVolume(next));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => driver.setAudioVolume(next),
+          ),
+        );
       case EscalationAction.reRaiseWindow:
-        unawaited(_reRaise(alarmId));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.windowUnavailable,
+            () => _reRaise(alarmId),
+          ),
+        );
       case EscalationAction.changeAccent:
         final current = _accentByAlarm[alarmId] ?? accentLadder.first;
         final next = _nextAccent(current);
         _accentByAlarm[alarmId] = next;
-        unawaited(_setAccent(alarmId, next));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.windowUnavailable,
+            () => _setAccent(alarmId, next),
+          ),
+        );
       case EscalationAction.holdWindowAndRemind:
         // Hold: re-assert the window and make sure the audio channel is
         // alive. The periodic reminder cadence is the engine re-sending
         // this step at `repeatEvery`.
-        unawaited(_reRaise(alarmId));
-        unawaited(_ensureAudio(alarmId));
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.windowUnavailable,
+            () => _reRaise(alarmId),
+          ),
+        );
+        unawaited(
+          _guard(
+            alarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => _ensureAudio(alarmId),
+          ),
+        );
     }
   }
 
@@ -249,19 +340,71 @@ class DesktopAlertSurface implements AlertSurface {
   void stop(String alarmId) {
     if (!_ringing.contains(alarmId)) return;
     _ringing.remove(alarmId);
+    onStop?.call(alarmId);
     final windows =
         _windowsByAlarm.remove(alarmId) ?? const <AlertWindowHandle>[];
-    // Free the close lock first: only an acknowledged alert may close.
+    // Restore the window to its normal state — an alert never ends by
+    // closing or hiding the window: free the close lock, drop always-on-top
+    // and fullscreen, then re-show and focus so the host (the agenda) is
+    // what the user sees. A genuine user close afterwards is the OS/tray
+    // close path again, because the close lock is off and the window is no
+    // longer owned by a ringing alarm.
     for (final window in windows) {
-      unawaited(driver.setPreventClose(window, false));
-      unawaited(driver.closeWindow(window));
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.windowUnavailable,
+          () => driver.setPreventClose(window, false),
+        ),
+      );
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.windowUnavailable,
+          () => driver.setAlwaysOnTop(window, false),
+        ),
+      );
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.windowUnavailable,
+          () => driver.setFullScreen(window, false),
+        ),
+      );
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.windowUnavailable,
+          () => driver.showWindow(window),
+        ),
+      );
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.windowUnavailable,
+          () => driver.focusWindow(window),
+        ),
+      );
     }
     if (alarmId == _audioAlarmId) {
       _audioAlarmId = null;
-      unawaited(driver.stopAudio());
+      unawaited(
+        _guard(
+          alarmId,
+          AlarmFailureReason.audioUnavailable,
+          driver.stopAudio,
+        ),
+      );
       if (_ringing.isNotEmpty) {
         // Another alert is still ringing: its cycle takes the channel.
-        unawaited(_startAudio(_ringing.first));
+        final nextAlarmId = _ringing.first;
+        unawaited(
+          _guard(
+            nextAlarmId,
+            AlarmFailureReason.audioUnavailable,
+            () => _startAudio(nextAlarmId),
+          ),
+        );
       }
     }
   }
@@ -320,6 +463,45 @@ class DesktopAlertSurface implements AlertSurface {
   // ---------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------
+
+  /// Runs one fire-and-forget operation and reports its failure exactly once.
+  Future<void> _guard(
+    String alarmId,
+    AlarmFailureReason reason,
+    Future<void> Function() operation,
+  ) async {
+    try {
+      await operation();
+    } catch (error) {
+      failureReporter.report(
+        AlertOperationFailure(
+          reason: reason,
+          alarmId: alarmId,
+          message: error.toString(),
+        ),
+      );
+    }
+  }
+
+  /// Builds the host-UI presentation of [trigger]: the matching agenda
+  /// occurrence when one exists, else the generic fallback title.
+  RingingAlarm _ringingAlarmFor(AlertTrigger trigger) {
+    EventOccurrence? occurrence;
+    for (final candidate in occurrences?.call() ?? const <EventOccurrence>[]) {
+      if (candidate.id == trigger.occurrenceId) {
+        occurrence = candidate;
+        break;
+      }
+    }
+    return RingingAlarm(
+      alarmId: trigger.alarmId,
+      occurrenceId: trigger.occurrenceId,
+      startUtc: occurrence?.startUtc ?? trigger.instant,
+      title: occurrence?.title ?? 'Meeting alert',
+      accent: trigger.lead.profile.accent,
+      joinInfo: occurrence?.joinInfo,
+    );
+  }
 
   Future<void> _openWindows(
     String alarmId, {
@@ -401,14 +583,23 @@ class DesktopAlertSurface implements AlertSurface {
   }
 
   void _onWindowCloseRequested(AlertWindowHandle window) {
-    unawaited(_reRaiseAfterCloseAttempt(window));
+    final alarmId = _ownerOf(window);
+    if (alarmId == null || !_ringing.contains(alarmId)) return;
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.windowUnavailable,
+        () => _reRaiseAfterCloseAttempt(window, alarmId),
+      ),
+    );
   }
 
   /// The acknowledgement gate: a close attempt on a ringing alert re-arms
   /// close prevention, re-raises the window and keeps the audio going.
-  Future<void> _reRaiseAfterCloseAttempt(AlertWindowHandle window) async {
-    final owner = _ownerOf(window);
-    if (owner == null || !_ringing.contains(owner)) return;
+  Future<void> _reRaiseAfterCloseAttempt(
+    AlertWindowHandle window,
+    String owner,
+  ) async {
     _closeAttemptsByAlarm[owner] = (_closeAttemptsByAlarm[owner] ?? 0) + 1;
     await driver.setPreventClose(window, true);
     await driver.showWindow(window);
@@ -423,7 +614,13 @@ class DesktopAlertSurface implements AlertSurface {
     if (alarmId == null || !_ringing.contains(alarmId)) return;
     final t = _triggerByAlarm[alarmId];
     if (t == null || !t.lead.profile.loopAudio) return;
-    unawaited(_startAudio(alarmId));
+    unawaited(
+      _guard(
+        alarmId,
+        AlarmFailureReason.audioUnavailable,
+        () => _startAudio(alarmId),
+      ),
+    );
   }
 }
 

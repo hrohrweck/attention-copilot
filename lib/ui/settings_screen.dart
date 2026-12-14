@@ -2,115 +2,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../app/notifications/notification_gateway.dart';
+import '../data/storage/settings_extras.dart';
 import '../data/storage/settings_store.dart';
 
-/// Presentation-layer settings that are not (yet) part of the persisted
-/// [AppSettings] document. The screen renders these and reports changes
-/// through [SettingsScreen.onExtrasChanged]; wiring them to a store is the
-/// caller's job.
-@immutable
-class SettingsExtras {
-  const SettingsExtras({
-    this.repeatIntervalSeconds = 30,
-    this.volumeRampEnabled = true,
-    this.maxAlertDurationMinutes = 5,
-    this.quietWhenAwayMinutes = 5,
-    this.alertWhileLockedOrAway = false,
-    this.audioSourceId = 'system',
-    this.icsUrl,
-    this.macCalendarsEnabled = false,
-    this.trayEnabled = true,
-    this.residentEnabled = false,
-    this.autostartEnabled = false,
-  });
-
-  static const SettingsExtras defaults = SettingsExtras();
-
-  /// Audio source ids offered in the selection control.
-  static const List<String> audioSourceIds = ['system', 'chime', 'alarm'];
-
-  /// Human-readable label for an [audioSourceIds] entry.
-  static String audioSourceLabel(String id) {
-    switch (id) {
-      case 'system':
-        return 'System default';
-      case 'chime':
-        return 'Chime';
-      case 'alarm':
-        return 'Alarm';
-      default:
-        return id;
-    }
-  }
-
-  /// How often the audio cycle repeats while unacknowledged, in seconds.
-  final int repeatIntervalSeconds;
-
-  /// Whether the alert volume is raised over time (volume ramp).
-  final bool volumeRampEnabled;
-
-  /// Upper bound for how long an alert may ring, in minutes.
-  final int maxAlertDurationMinutes;
-
-  /// Away duration after which alerts are deferred while absent, in minutes.
-  final int quietWhenAwayMinutes;
-
-  /// When true the alert fires even while the machine is locked or the user
-  /// is away.
-  final bool alertWhileLockedOrAway;
-
-  /// Selected audio source id (one of [audioSourceIds]).
-  final String audioSourceId;
-
-  /// Configured ICS feed URL, or null when not configured.
-  final String? icsUrl;
-
-  /// Whether the macOS native calendar source is switched on.
-  final bool macCalendarsEnabled;
-
-  /// Whether the system tray icon is shown.
-  final bool trayEnabled;
-
-  /// Whether the app stays resident in the background.
-  final bool residentEnabled;
-
-  /// Whether the app starts at login.
-  final bool autostartEnabled;
-
-  static const Object _unset = Object();
-
-  /// Returns a copy with the given fields replaced. Pass `icsUrl: null` to
-  /// clear the configured ICS feed.
-  SettingsExtras copyWith({
-    int? repeatIntervalSeconds,
-    bool? volumeRampEnabled,
-    int? maxAlertDurationMinutes,
-    int? quietWhenAwayMinutes,
-    bool? alertWhileLockedOrAway,
-    String? audioSourceId,
-    Object? icsUrl = _unset,
-    bool? macCalendarsEnabled,
-    bool? trayEnabled,
-    bool? residentEnabled,
-    bool? autostartEnabled,
-  }) {
-    return SettingsExtras(
-      repeatIntervalSeconds: repeatIntervalSeconds ?? this.repeatIntervalSeconds,
-      volumeRampEnabled: volumeRampEnabled ?? this.volumeRampEnabled,
-      maxAlertDurationMinutes:
-          maxAlertDurationMinutes ?? this.maxAlertDurationMinutes,
-      quietWhenAwayMinutes: quietWhenAwayMinutes ?? this.quietWhenAwayMinutes,
-      alertWhileLockedOrAway:
-          alertWhileLockedOrAway ?? this.alertWhileLockedOrAway,
-      audioSourceId: audioSourceId ?? this.audioSourceId,
-      icsUrl: identical(icsUrl, _unset) ? this.icsUrl : icsUrl as String?,
-      macCalendarsEnabled: macCalendarsEnabled ?? this.macCalendarsEnabled,
-      trayEnabled: trayEnabled ?? this.trayEnabled,
-      residentEnabled: residentEnabled ?? this.residentEnabled,
-      autostartEnabled: autostartEnabled ?? this.autostartEnabled,
-    );
-  }
-}
+export '../data/storage/settings_extras.dart' show SettingsExtras;
 
 /// Presentation-only settings screen.
 ///
@@ -132,6 +28,9 @@ class SettingsScreen extends StatefulWidget {
     this.onIcsConnect,
     this.onIcsDisconnect,
     this.onOpenDiagnostics,
+    this.notificationPermission,
+    this.onRequestNotifications,
+    this.onOpenNotificationSettings,
   });
 
   /// The persisted settings to render.
@@ -168,6 +67,17 @@ class SettingsScreen extends StatefulWidget {
 
   /// Invoked when the user opens the diagnostics section.
   final VoidCallback? onOpenDiagnostics;
+
+  /// The live notification permission posture, rendered by the macOS-only
+  /// notification row. Null while the posture is still being probed.
+  final NotificationPermission? notificationPermission;
+
+  /// Invoked when the user taps "Enable Notifications" (the deferred,
+  /// in-context permission request).
+  final VoidCallback? onRequestNotifications;
+
+  /// Invoked when the user taps "Open Settings" on the notification row.
+  final VoidCallback? onOpenNotificationSettings;
 
   /// Validates a complete lead-time list. Canonical order is longest lead
   /// time first, earliest alert last (the persisted default is `[10, 1]`):
@@ -550,13 +460,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         Text('Calendar sources', style: theme.textTheme.titleMedium),
         _buildGoogleSection(),
         _buildIcsSection(),
-        SwitchListTile(
-          key: const Key('settings.macCalendars'),
-          title: const Text('Use macOS calendar integration'),
-          value: _extras.macCalendarsEnabled,
-          onChanged: (v) =>
-              _emitExtras(_extras.copyWith(macCalendarsEnabled: v)),
-        ),
+        if (defaultTargetPlatform == TargetPlatform.macOS)
+          SwitchListTile(
+            key: const Key('settings.macCalendars'),
+            title: const Text('Use macOS calendar integration'),
+            value: _extras.macCalendarsEnabled,
+            onChanged: (v) =>
+                _emitExtras(_extras.copyWith(macCalendarsEnabled: v)),
+          ),
+        if (defaultTargetPlatform == TargetPlatform.macOS)
+          _buildNotificationsTile(),
         if (defaultTargetPlatform == TargetPlatform.android)
           SwitchListTile(
             key: const Key('settings.deviceCalendars'),
@@ -652,6 +565,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: const Text('Restore defaults'),
         ),
       ],
+    );
+  }
+
+  /// The macOS notification row: "Enable Notifications" while the OS prompt
+  /// was never shown, "Open Settings" once denied, a plain "Enabled" state
+  /// after a grant. The actions only report the tap; the permission flow and
+  /// its denial SnackBar live in the route, mirroring the calendar flow.
+  Widget _buildNotificationsTile() {
+    final permission = widget.notificationPermission;
+    final String subtitle;
+    final Widget? action;
+    switch (permission) {
+      case NotificationPermission.notDetermined:
+        subtitle = 'Not enabled';
+        action = TextButton(
+          key: const Key('settings.enableNotifications'),
+          onPressed: widget.onRequestNotifications,
+          child: const Text('Enable Notifications'),
+        );
+      case NotificationPermission.denied:
+        subtitle = 'Denied';
+        action = TextButton(
+          key: const Key('settings.openNotificationSettings'),
+          onPressed: widget.onOpenNotificationSettings,
+          child: const Text('Open Settings'),
+        );
+      case NotificationPermission.granted:
+        subtitle = 'Enabled';
+        action = null;
+      case NotificationPermission.unknown || null:
+        subtitle = 'Checking notification permission…';
+        action = null;
+    }
+    return ListTile(
+      key: const Key('settings.notifications'),
+      leading: const Icon(Icons.notifications_outlined),
+      title: const Text('Notifications'),
+      subtitle: Text(subtitle),
+      trailing: action,
     );
   }
 

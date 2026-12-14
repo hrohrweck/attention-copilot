@@ -54,27 +54,52 @@ enum SourceStatusKind {
   permissionDenied,
 }
 
+/// Fine-grained platform permission posture behind a denied source status.
+enum SourcePermissionPosture {
+  /// The permission prompt has not been answered.
+  notDetermined,
+
+  /// The user denied access.
+  denied,
+
+  /// The operating system restricted access.
+  restricted,
+
+  /// The source may write but may not read calendar data.
+  writeOnly,
+
+  /// The current platform does not support the required permission flow.
+  unsupported,
+}
+
 /// Lifecycle state of a calendar source ([SourceStatusKind]) plus the reason
 /// of the failure when in [SourceStatusKind.error].
 ///
 /// Immutable value type with structural equality.
 class SourceStatus {
-  const SourceStatus._(this.kind, this.reason);
+  const SourceStatus._(this.kind, this.reason, this.permissionPosture);
 
-  const SourceStatus.idle() : this._(SourceStatusKind.idle, null);
+  const SourceStatus.idle() : this._(SourceStatusKind.idle, null, null);
 
-  const SourceStatus.refreshing() : this._(SourceStatusKind.refreshing, null);
+  const SourceStatus.refreshing()
+    : this._(SourceStatusKind.refreshing, null, null);
 
   /// Machine-readable-ish reason of the failure, e.g. the exception text.
   const SourceStatus.error(String reason)
-      : this._(SourceStatusKind.error, reason);
+    : this._(SourceStatusKind.error, reason, null);
 
-  const SourceStatus.permissionDenied([String? reason])
-      : this._(SourceStatusKind.permissionDenied, reason);
+  const SourceStatus.permissionDenied([
+    String? reason,
+    SourcePermissionPosture? permissionPosture,
+  ]) : this._(SourceStatusKind.permissionDenied, reason, permissionPosture);
 
   final SourceStatusKind kind;
 
+  /// Human-readable diagnostic. Decision code must use [permissionPosture].
   final String? reason;
+
+  /// Typed permission failure detail, independent of the diagnostic [reason].
+  final SourcePermissionPosture? permissionPosture;
 
   bool get isIdle => kind == SourceStatusKind.idle;
   bool get isRefreshing => kind == SourceStatusKind.refreshing;
@@ -86,10 +111,11 @@ class SourceStatus {
       identical(this, other) ||
       other is SourceStatus &&
           other.kind == kind &&
-          other.reason == reason;
+          other.reason == reason &&
+          other.permissionPosture == permissionPosture;
 
   @override
-  int get hashCode => Object.hash(kind, reason);
+  int get hashCode => Object.hash(kind, reason, permissionPosture);
 
   @override
   String toString() {
@@ -122,9 +148,13 @@ enum SourcePermissionState {
 /// fetch time. The orchestrator maps it to `permission-denied`, never to a
 /// generic error, and applies no backoff.
 class SourcePermissionDeniedException implements Exception {
-  const SourcePermissionDeniedException([this.message]);
+  const SourcePermissionDeniedException([this.message, this.posture]);
 
+  /// Human-readable diagnostic only; use [posture] for permission decisions.
   final String? message;
+
+  /// Fine-grained permission failure, when the source can provide one.
+  final SourcePermissionPosture? posture;
 
   @override
   String toString() =>
@@ -164,6 +194,10 @@ abstract class CalendarSource {
   /// fetch and records `permission-denied` without calling [fetch] when it is
   /// [SourcePermissionState.denied].
   SourcePermissionState get permissionState => SourcePermissionState.notRequired;
+
+  /// Fine-grained permission posture for a denied or not-yet-granted source.
+  /// Null when the source has no more detail than [permissionState].
+  SourcePermissionPosture? get permissionPosture => null;
 
   /// Fetches the occurrences for the current agenda window.
   ///

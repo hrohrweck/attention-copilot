@@ -15,7 +15,12 @@ concurrency:
 jobs:
   linux:
     name: linux (analyze + test + build)
-    runs-on: ubuntu-latest
+    # Pinned to 24.04: on ubuntu-latest (26.04) the newer libayatana-appindicator
+    # headers mark app_indicator_new deprecated and the tray_manager plugin's
+    # C++ fails the build under -Werror; 22.04 can no longer install the
+    # gstreamer dev packages. 24.04 is proven by the Jenkins Linux build, which
+    # compiles this dependency set green. Revisit when tray_manager ships a fix.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

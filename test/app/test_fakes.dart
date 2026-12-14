@@ -8,6 +8,7 @@ import 'dart:io';
 
 import 'package:attention_copilot/alert/alert_surface.dart';
 import 'package:attention_copilot/app/composition_root.dart';
+import 'package:attention_copilot/app/notifications/notification_gateway.dart';
 import 'package:attention_copilot/data/sources/registry.dart';
 import 'package:attention_copilot/data/sources/source.dart';
 import 'package:attention_copilot/data/storage/agenda_cache.dart';
@@ -19,6 +20,7 @@ import 'package:attention_copilot/domain/models/calendar_source_id.dart';
 import 'package:attention_copilot/domain/models/event_occurrence.dart';
 import 'package:attention_copilot/presence/presence_service.dart';
 import 'package:attention_copilot/ui/onboarding_wizard.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' show Ref;
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/timezone.dart' as tz;
@@ -154,10 +156,59 @@ class NoopBootstrapper extends AppBootstrapper {
   void build() {}
 }
 
+/// Recording [NotificationGateway]: pure memory, no plugin or native channel.
+class FakeNotificationGateway implements NotificationGateway {
+  /// The posture [checkPermission] reports.
+  NotificationPermission posture = NotificationPermission.notDetermined;
+
+  /// Overrides the outcome [requestPermission] returns; when null the
+  /// outcome is derived from [posture].
+  NotificationRequestOutcome? requestOutcome;
+
+  int checkCalls = 0;
+  int requestCalls = 0;
+  int openSettingsCalls = 0;
+
+  /// Every banner the gateway was asked to show, in order.
+  final List<({String title, String body})> shown = [];
+
+  @override
+  Future<NotificationPermission> checkPermission() async {
+    checkCalls++;
+    return posture;
+  }
+
+  @override
+  Future<NotificationRequestOutcome> requestPermission() async {
+    requestCalls++;
+    final outcome = requestOutcome;
+    if (outcome != null) {
+      return outcome;
+    }
+    return switch (posture) {
+      NotificationPermission.granted => const NotificationPermissionGranted(),
+      _ => const NotificationPermissionDenied(),
+    };
+  }
+
+  @override
+  Future<void> showTestNotification({
+    required String title,
+    required String body,
+  }) async {
+    shown.add((title: title, body: body));
+  }
+
+  @override
+  Future<void> openSettings() async {
+    openSettingsCalls++;
+  }
+}
+
 /// Everything the smoke test overrides, plus handles for asserting on the
 /// wiring after the boot.
 class SmokeHarness {
-  SmokeHarness({required this.anySourceConfigured}) {
+  SmokeHarness({required this.anySourceConfigured, this.surfaceOverride}) {
     final registry = CalendarSourceRegistry();
     if (anySourceConfigured) {
       registry.register(FakeAgendaSource(), enabled: true);
@@ -182,12 +233,13 @@ class SmokeHarness {
       ),
       presenceServiceProvider.overrideWithValue(presence),
       alertSchedulerPortProvider.overrideWithValue(scheduler),
-      alertSurfaceProvider.overrideWithValue(surface),
+      alertSurfaceProvider.overrideWith(surfaceOverride ?? (ref) => surface),
       alertPersistencePortProvider.overrideWithValue(persistence),
       androidResilienceProvider.overrideWith((ref) async => null),
       bootstrapperProvider.overrideWith(NoopBootstrapper.new),
       heartbeatEnabledProvider.overrideWithValue(false),
       openUrlProvider.overrideWithValue(openedUrls.add),
+      notificationGatewayProvider.overrideWithValue(notificationGateway),
     ];
   }
 
@@ -195,12 +247,18 @@ class SmokeHarness {
   /// (onboarding path).
   final bool anySourceConfigured;
 
+  /// Replaces the default [FakeAlertSurface] with a custom surface factory —
+  /// e.g. a real [DesktopAlertSurface] over a fake driver — so a test can
+  /// drive the real ring/stop wiring end to end.
+  final AlertSurfacePort Function(Ref ref)? surfaceOverride;
+
   final MemorySettingsStore settingsStore = MemorySettingsStore();
   final MemoryAgendaCache agendaCache = MemoryAgendaCache();
   final MemoryEnginePersistence persistence = MemoryEnginePersistence();
   final RecordingSchedulerPort scheduler = RecordingSchedulerPort();
   final FakeAlertSurface surface = FakeAlertSurface();
   final FakePresenceService presence = FakePresenceService();
+  final FakeNotificationGateway notificationGateway = FakeNotificationGateway();
   final List<String> openedUrls = [];
 
   /// The provider overrides built from the fakes above.

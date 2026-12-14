@@ -33,9 +33,17 @@ class AttentionCopilotApp extends ConsumerWidget {
 
     return MaterialApp(
       navigatorKey: ref.watch(navigatorKeyProvider),
+      scaffoldMessengerKey: ref.watch(scaffoldMessengerKeyProvider),
       title: 'Attention Copilot',
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
+      ),
+      // The failure listener sits above the ringing host so it stays mounted
+      // while an alert rings; the desktop ringing host wraps the navigator:
+      // while an alert rings, the main window shows the acknowledgement-gated
+      // ringing view instead of the route content.
+      builder: (context, child) => AlertFailureSnackBarListener(
+        child: DesktopRingingHost(child: child),
       ),
       home: const HomeRouter(),
       routes: {

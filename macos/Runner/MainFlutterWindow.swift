@@ -16,6 +16,9 @@ class MainFlutterWindow: NSWindow {
     EventKitPlugin.register(
       with: flutterViewController.registrar(forPlugin: "EventKitPlugin"))
 
+    NotificationSettingsPlugin.register(
+      with: flutterViewController.registrar(forPlugin: "NotificationSettingsPlugin"))
+
     super.awakeFromNib()
   }
 }
