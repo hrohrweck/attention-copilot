@@ -18,10 +18,13 @@
 /// The sink is not the alert surface. A later task wires emission to the
 /// notification poster; this channel's job ends at correct emission
 /// semantics - toggled-off classes never reach the sink, and every enabled
-/// event reaches it exactly once per stable ID.
+/// event reaches it exactly once per stable ID. Emission is routed through
+/// the loudness policy (`loudness_policy.dart`, [deliverGhEvent]): every
+/// kind is banner-grade today, so the sink only ever receives banner posts.
 library;
 
 import 'github_event.dart';
+import 'loudness_policy.dart';
 import 'seen_set_store.dart';
 
 /// Emits each newly seen, toggle-enabled [GhEvent] exactly once through the
@@ -57,7 +60,7 @@ class GhInstantChannel {
     for (final event in events) {
       if (!_enabledKinds.contains(event.kind)) continue;
       if (await _store.checkAndMark(event.id)) {
-        _onEvent(event);
+        deliverGhEvent(event, postBanner: _onEvent);
         emitted.add(event);
       }
     }
