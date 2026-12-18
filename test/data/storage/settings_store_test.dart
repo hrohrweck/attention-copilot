@@ -17,6 +17,11 @@ void _expectExtras(SettingsExtras actual, SettingsExtras expected) {
   expect(actual.trayEnabled, expected.trayEnabled);
   expect(actual.residentEnabled, expected.residentEnabled);
   expect(actual.autostartEnabled, expected.autostartEnabled);
+  expect(actual.githubApprovalEnabled, expected.githubApprovalEnabled);
+  expect(actual.githubFailedCheckEnabled, expected.githubFailedCheckEnabled);
+  expect(actual.githubCommentEnabled, expected.githubCommentEnabled);
+  expect(actual.githubPostMergeFailureEnabled,
+      expected.githubPostMergeFailureEnabled);
 }
 
 void main() {
@@ -123,6 +128,10 @@ void main() {
         trayEnabled: false,
         residentEnabled: true,
         autostartEnabled: true,
+        githubApprovalEnabled: true,
+        githubFailedCheckEnabled: false,
+        githubCommentEnabled: true,
+        githubPostMergeFailureEnabled: false,
       );
       final store = SettingsStore();
 
@@ -160,6 +169,52 @@ void main() {
       final expected = SettingsExtras.defaults
           .copyWith(repeatIntervalSeconds: 60, macCalendarsEnabled: true);
       _expectExtras(result.settings.extras, expected);
+    });
+
+    test('missing GitHub toggles in stored extras default to false', () async {
+      SharedPreferences.setMockInitialValues({
+        SettingsStore.storageKey: jsonEncode({
+          'schemaVersion': 1,
+          'extras': {'schemaVersion': 1},
+        }),
+      });
+      final store = SettingsStore();
+
+      final result = await store.load();
+
+      expect(result.loadIssue, isNull);
+      expect(result.settings.extras.githubApprovalEnabled, isFalse);
+      expect(result.settings.extras.githubFailedCheckEnabled, isFalse);
+      expect(result.settings.extras.githubCommentEnabled, isFalse);
+      expect(result.settings.extras.githubPostMergeFailureEnabled, isFalse);
+      expect(SettingsExtras.defaults.githubApprovalEnabled, isFalse);
+      expect(SettingsExtras.defaults.githubFailedCheckEnabled, isFalse);
+      expect(SettingsExtras.defaults.githubCommentEnabled, isFalse);
+      expect(SettingsExtras.defaults.githubPostMergeFailureEnabled, isFalse);
+    });
+
+    test('malformed GitHub toggle values fall back to false', () async {
+      SharedPreferences.setMockInitialValues({
+        SettingsStore.storageKey: jsonEncode({
+          'schemaVersion': 1,
+          'extras': {
+            'schemaVersion': 1,
+            'githubApprovalEnabled': 'yes',
+            'githubFailedCheckEnabled': 1,
+            'githubCommentEnabled': 'true',
+            'githubPostMergeFailureEnabled': null,
+          },
+        }),
+      });
+      final store = SettingsStore();
+
+      final result = await store.load();
+
+      expect(result.loadIssue, isNull);
+      expect(result.settings.extras.githubApprovalEnabled, isFalse);
+      expect(result.settings.extras.githubFailedCheckEnabled, isFalse);
+      expect(result.settings.extras.githubCommentEnabled, isFalse);
+      expect(result.settings.extras.githubPostMergeFailureEnabled, isFalse);
     });
 
     test('malformed extras fields fall back to defaults', () async {

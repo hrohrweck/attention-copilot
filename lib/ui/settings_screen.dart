@@ -31,6 +31,7 @@ class SettingsScreen extends StatefulWidget {
     this.notificationPermission,
     this.onRequestNotifications,
     this.onOpenNotificationSettings,
+    this.onSaveGithubPat,
   });
 
   /// The persisted settings to render.
@@ -78,6 +79,11 @@ class SettingsScreen extends StatefulWidget {
 
   /// Invoked when the user taps "Open Settings" on the notification row.
   final VoidCallback? onOpenNotificationSettings;
+
+  /// Invoked with the typed personal access token when the user taps "Save"
+  /// in the GitHub section. The token is a secret: this screen only reports
+  /// the value the user just typed and never reads a stored one back.
+  final ValueChanged<String>? onSaveGithubPat;
 
   /// Validates a complete lead-time list. Canonical order is longest lead
   /// time first, earliest alert last (the persisted default is `[10, 1]`):
@@ -164,6 +170,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late SettingsExtras _extras;
   late final TextEditingController _clientIdController;
   late final TextEditingController _icsUrlController;
+  late final TextEditingController _githubPatController;
   String? _clientIdError;
   String? _icsUrlError;
 
@@ -182,6 +189,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _clientIdController =
         TextEditingController(text: _settings.googleClientId ?? '');
     _icsUrlController = TextEditingController(text: _extras.icsUrl ?? '');
+    // Starts empty on purpose: a stored token is never shown in this field.
+    _githubPatController = TextEditingController();
   }
 
   @override
@@ -207,6 +216,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _clientIdController.dispose();
     _icsUrlController.dispose();
+    _githubPatController.dispose();
     super.dispose();
   }
 
@@ -346,6 +356,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     widget.onIcsDisconnect?.call();
   }
 
+  void _saveGithubPat() {
+    final value = _githubPatController.text.trim();
+    if (value.isEmpty) {
+      return;
+    }
+    widget.onSaveGithubPat?.call(value);
+    _githubPatController.clear();
+  }
+
   // ---------------------------------------------------------------------
   // Build
   // ---------------------------------------------------------------------
@@ -478,6 +497,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onChanged: (v) => _emitSettings(
                 _settings.copyWith(deviceCalendarsEnabled: v)),
           ),
+        const Divider(),
+        Text('GitHub', style: theme.textTheme.titleMedium),
+        SwitchListTile(
+          key: const Key('settings.githubApproval'),
+          title: const Text('Pull request approved'),
+          value: _extras.githubApprovalEnabled,
+          onChanged: (v) =>
+              _emitExtras(_extras.copyWith(githubApprovalEnabled: v)),
+        ),
+        SwitchListTile(
+          key: const Key('settings.githubFailedCheck'),
+          title: const Text('Failed check on my PR'),
+          value: _extras.githubFailedCheckEnabled,
+          onChanged: (v) =>
+              _emitExtras(_extras.copyWith(githubFailedCheckEnabled: v)),
+        ),
+        SwitchListTile(
+          key: const Key('settings.githubComment'),
+          title: const Text('New comment'),
+          value: _extras.githubCommentEnabled,
+          onChanged: (v) =>
+              _emitExtras(_extras.copyWith(githubCommentEnabled: v)),
+        ),
+        SwitchListTile(
+          key: const Key('settings.githubPostMergeFailure'),
+          title: const Text('Post-merge workflow failed'),
+          value: _extras.githubPostMergeFailureEnabled,
+          onChanged: (v) => _emitExtras(
+              _extras.copyWith(githubPostMergeFailureEnabled: v)),
+        ),
+        _buildGithubPatSection(),
+        const Padding(
+          padding: EdgeInsets.only(left: 16, bottom: 8),
+          child: Text(
+              'Alerts are posted as notifications while the app is running (desktop) / in the background (Android).'),
+        ),
         const Divider(),
         Text('System integration', style: theme.textTheme.titleMedium),
         SwitchListTile(
@@ -723,6 +778,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     onPressed: _connectIcs,
                     child: const Text('Connect'),
                   ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// The GitHub token entry: an obscured field that only ever shows what the
+  /// user just typed. Saving reports the typed value through
+  /// [SettingsScreen.onSaveGithubPat] and clears the field; a stored token
+  /// is never read back into it.
+  Widget _buildGithubPatSection() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: const Key('settings.githubPatField'),
+            controller: _githubPatController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'GitHub personal access token',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.tonal(
+              key: const Key('settings.githubPatSave'),
+              onPressed:
+                  widget.onSaveGithubPat == null ? null : _saveGithubPat,
+              child: const Text('Save'),
+            ),
           ),
         ],
       ),

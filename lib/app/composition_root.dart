@@ -314,26 +314,26 @@ final githubEventSinkProvider = Provider<void Function(GhEvent)>((ref) {
   };
 });
 
-/// The enabled GitHub event kinds for the instant channel.
-///
-/// TODO(Task 7): derive this from the four per-kind toggle fields on
-/// [SettingsExtras] once that task adds them. Until then every kind is
-/// enabled. The provider already watches [settingsExtrasProvider], so the
-/// toggle wiring later is a derivation change only, here.
+/// The enabled GitHub event kinds for the instant channel, derived from the
+/// four per-kind toggles on [SettingsExtras]. Watches
+/// [settingsExtrasProvider], so flipping a toggle rebuilds this set (and the
+/// channel below) immediately; while extras are still loading the defaults
+/// (all kinds off) apply.
 final githubEnabledKindsProvider = Provider<Set<GhEventKind>>((ref) {
-  ref.watch(settingsExtrasProvider);
-  return const {
-    GhEventKind.approval,
-    GhEventKind.failedCheck,
-    GhEventKind.comment,
-    GhEventKind.postMergeFailure,
+  final extras =
+      ref.watch(settingsExtrasProvider).value ?? SettingsExtras.defaults;
+  return {
+    if (extras.githubApprovalEnabled) GhEventKind.approval,
+    if (extras.githubFailedCheckEnabled) GhEventKind.failedCheck,
+    if (extras.githubCommentEnabled) GhEventKind.comment,
+    if (extras.githubPostMergeFailureEnabled) GhEventKind.postMergeFailure,
   };
 });
 
 /// The instant channel, rebuilt whenever the settings extras change (which
-/// is what a toggle change will do in Task 7): enabled kinds are snapshotted
-/// at construction. The seen-set store is shared across rebuilds, so a
-/// rebuilt channel never re-delivers an already-seen event.
+/// is what a GitHub toggle change does): enabled kinds are snapshotted at
+/// construction. The seen-set store is shared across rebuilds, so a rebuilt
+/// channel never re-delivers an already-seen event.
 final githubInstantChannelProvider = Provider<GhInstantChannel>((ref) {
   ref.watch(settingsExtrasProvider);
   return GhInstantChannel(
@@ -1866,6 +1866,8 @@ class SettingsRoute extends ConsumerWidget {
                 unawaited(_requestNotifications(context, ref)),
             onOpenNotificationSettings: () =>
                 unawaited(_openNotificationSettings(ref)),
+            onSaveGithubPat: (pat) =>
+                unawaited(_saveGithubPat(context, ref, pat)),
           ),
         ),
       ),
@@ -2023,6 +2025,32 @@ class SettingsRoute extends ConsumerWidget {
   Future<void> _disconnectIcs(WidgetRef ref) async {
     await ref.read(secretStoreProvider).saveIcsBearerUrl(null);
     ref.read(registryRevisionProvider.notifier).bump();
+  }
+
+  /// Saves a newly entered GitHub token to the secret store and resets the
+  /// poller, so a poller blocked by the old token (rejected, rate-limited
+  /// or missing) resumes polling with the new credential on the next cycle.
+  /// The auth client's cache notices the token change on its own, so no
+  /// further invalidation is needed here.
+  Future<void> _saveGithubPat(
+    BuildContext context,
+    WidgetRef ref,
+    String pat,
+  ) async {
+    try {
+      await ref.read(secretStoreProvider).saveGithubPat(pat);
+    } catch (error) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not save GitHub token: $error')),
+      );
+      return;
+    }
+    ref.read(githubPollerProvider).reset();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('GitHub token saved.')),
+    );
   }
 }
 

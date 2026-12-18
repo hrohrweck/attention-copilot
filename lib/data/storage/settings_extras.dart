@@ -18,6 +18,10 @@ class SettingsExtras {
     this.trayEnabled = true,
     this.residentEnabled = false,
     this.autostartEnabled = false,
+    this.githubApprovalEnabled = false,
+    this.githubFailedCheckEnabled = false,
+    this.githubCommentEnabled = false,
+    this.githubPostMergeFailureEnabled = false,
   });
 
   static const SettingsExtras defaults = SettingsExtras();
@@ -74,6 +78,18 @@ class SettingsExtras {
   /// Whether the app starts at login.
   final bool autostartEnabled;
 
+  /// Whether a review approving my PR is delivered as a notification.
+  final bool githubApprovalEnabled;
+
+  /// Whether a failed check on my PR is delivered as a notification.
+  final bool githubFailedCheckEnabled;
+
+  /// Whether a comment on my PR is delivered as a notification.
+  final bool githubCommentEnabled;
+
+  /// Whether a post-merge Actions failure is delivered as a notification.
+  final bool githubPostMergeFailureEnabled;
+
   static const Object _unset = Object();
 
   /// Parses persisted extras tolerantly. Missing or malformed fields use the
@@ -102,6 +118,15 @@ class SettingsExtras {
           _readBool(json['residentEnabled'], defaults.residentEnabled),
       autostartEnabled:
           _readBool(json['autostartEnabled'], defaults.autostartEnabled),
+      githubApprovalEnabled: _readBool(
+          json['githubApprovalEnabled'], defaults.githubApprovalEnabled),
+      githubFailedCheckEnabled: _readBool(
+          json['githubFailedCheckEnabled'], defaults.githubFailedCheckEnabled),
+      githubCommentEnabled: _readBool(
+          json['githubCommentEnabled'], defaults.githubCommentEnabled),
+      githubPostMergeFailureEnabled: _readBool(
+          json['githubPostMergeFailureEnabled'],
+          defaults.githubPostMergeFailureEnabled),
     );
   }
 
@@ -118,6 +143,10 @@ class SettingsExtras {
         'trayEnabled': trayEnabled,
         'residentEnabled': residentEnabled,
         'autostartEnabled': autostartEnabled,
+        'githubApprovalEnabled': githubApprovalEnabled,
+        'githubFailedCheckEnabled': githubFailedCheckEnabled,
+        'githubCommentEnabled': githubCommentEnabled,
+        'githubPostMergeFailureEnabled': githubPostMergeFailureEnabled,
       };
 
   /// Returns a copy with the given fields replaced. Pass `icsUrl: null` to
@@ -134,6 +163,10 @@ class SettingsExtras {
     bool? trayEnabled,
     bool? residentEnabled,
     bool? autostartEnabled,
+    bool? githubApprovalEnabled,
+    bool? githubFailedCheckEnabled,
+    bool? githubCommentEnabled,
+    bool? githubPostMergeFailureEnabled,
   }) {
     return SettingsExtras(
       repeatIntervalSeconds: repeatIntervalSeconds ?? this.repeatIntervalSeconds,
@@ -149,6 +182,13 @@ class SettingsExtras {
       trayEnabled: trayEnabled ?? this.trayEnabled,
       residentEnabled: residentEnabled ?? this.residentEnabled,
       autostartEnabled: autostartEnabled ?? this.autostartEnabled,
+      githubApprovalEnabled:
+          githubApprovalEnabled ?? this.githubApprovalEnabled,
+      githubFailedCheckEnabled:
+          githubFailedCheckEnabled ?? this.githubFailedCheckEnabled,
+      githubCommentEnabled: githubCommentEnabled ?? this.githubCommentEnabled,
+      githubPostMergeFailureEnabled: githubPostMergeFailureEnabled ??
+          this.githubPostMergeFailureEnabled,
     );
   }
 

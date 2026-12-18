@@ -28,6 +28,7 @@ class SettingsHarness {
   int diagnosticsCalls = 0;
   int requestNotificationsCalls = 0;
   int openNotificationSettingsCalls = 0;
+  String? githubPat;
 
   /// Makes the default test viewport tall enough that every row of the
   /// settings list is mounted without scrolling.
@@ -57,6 +58,7 @@ class SettingsHarness {
             notificationPermission: notificationPermission,
             onRequestNotifications: () => requestNotificationsCalls++,
             onOpenNotificationSettings: () => openNotificationSettingsCalls++,
+            onSaveGithubPat: (pat) => githubPat = pat,
           ),
         ),
       ),
@@ -458,7 +460,9 @@ void main() {
 
     expect(find.byKey(const Key('settings.deviceCalendars')), findsOneWidget);
     expect(find.text("Use this device's calendars"), findsOneWidget);
-    expect(find.textContaining('(Android)'), findsNothing);
+    // Scoped to the switch title: the GitHub footnote legitimately mentions
+    // "(Android)", so a screen-wide text search would match it.
+    expect(find.text("Use this device's calendars (Android)"), findsNothing);
   });
 
   testWidgets(
@@ -612,4 +616,104 @@ void main() {
       variant: TargetPlatformVariant.only(platform),
     );
   }
+
+  testWidgets('GitHub toggles render current extras and emit changes',
+      (tester) async {
+    SettingsHarness.useTallViewport(tester);
+    final harness = SettingsHarness(
+      settings: AppSettings.defaults(),
+      extras: const SettingsExtras(
+        githubApprovalEnabled: true,
+        githubFailedCheckEnabled: false,
+        githubCommentEnabled: true,
+        githubPostMergeFailureEnabled: false,
+      ),
+    );
+    await harness.pump(tester);
+
+    expect(find.text('GitHub'), findsOneWidget);
+    expect(
+      tester
+          .widget<SwitchListTile>(
+              find.byKey(const Key('settings.githubApproval')))
+          .value,
+      isTrue,
+    );
+    expect(
+      tester
+          .widget<SwitchListTile>(
+              find.byKey(const Key('settings.githubFailedCheck')))
+          .value,
+      isFalse,
+    );
+    expect(
+      tester
+          .widget<SwitchListTile>(
+              find.byKey(const Key('settings.githubComment')))
+          .value,
+      isTrue,
+    );
+    expect(
+      tester
+          .widget<SwitchListTile>(
+              find.byKey(const Key('settings.githubPostMergeFailure')))
+          .value,
+      isFalse,
+    );
+
+    // No fifth toggle.
+    expect(find.byKey(const Key('settings.githubOther')), findsNothing);
+    expect(find.text('Other'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('settings.githubApproval')));
+    await tester.pump();
+    expect(harness.extras.githubApprovalEnabled, isFalse);
+    expect(harness.extras.githubCommentEnabled, isTrue);
+
+    await tester.tap(find.byKey(const Key('settings.githubFailedCheck')));
+    await tester.pump();
+    expect(harness.extras.githubFailedCheckEnabled, isTrue);
+
+    await tester.tap(find.byKey(const Key('settings.githubComment')));
+    await tester.pump();
+    expect(harness.extras.githubCommentEnabled, isFalse);
+
+    await tester.tap(find.byKey(const Key('settings.githubPostMergeFailure')));
+    await tester.pump();
+    expect(harness.extras.githubPostMergeFailureEnabled, isTrue);
+  });
+
+  testWidgets('GitHub PAT field is obscured and save reports the typed value',
+      (tester) async {
+    SettingsHarness.useTallViewport(tester);
+    final harness = SettingsHarness(settings: AppSettings.defaults());
+    await harness.pump(tester);
+
+    final field = tester.widget<TextField>(
+        find.byKey(const Key('settings.githubPatField')));
+    expect(field.obscureText, isTrue);
+
+    await tester.enterText(
+        find.byKey(const Key('settings.githubPatField')), 'ghp_typed-token');
+    await tester.tap(find.byKey(const Key('settings.githubPatSave')));
+    await tester.pump();
+
+    expect(harness.githubPat, 'ghp_typed-token');
+    // The PAT is a secret: it must not enter the persisted extras.
+    expect(harness.extras.toJson().values, isNot(contains('ghp_typed-token')));
+  });
+
+  testWidgets('GitHub footnote explains where alerts are posted',
+      (tester) async {
+    SettingsHarness.useTallViewport(tester);
+    final harness = SettingsHarness(settings: AppSettings.defaults());
+    await harness.pump(tester);
+
+    expect(
+      find.text(
+          'Alerts are posted as notifications while the app is running '
+          '(desktop) / in the background (Android).'),
+      findsOneWidget,
+    );
+  });
 }
