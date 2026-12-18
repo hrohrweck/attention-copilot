@@ -16,12 +16,14 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:timezone/data/latest.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
@@ -47,6 +49,12 @@ import '../diagnostics/diagnostics_view.dart' as diagnostics;
 import '../domain/alert_engine.dart';
 import '../domain/alert_policy.dart';
 import '../domain/models/event_occurrence.dart';
+import '../github/github_auth.dart';
+import '../github/github_event.dart';
+import '../github/instant_channel.dart';
+import '../github/poller.dart';
+import '../github/query_model.dart';
+import '../github/seen_set_store.dart';
 import '../presence/presence_factory.dart';
 import '../presence/presence_service.dart';
 import '../presence/presence_state.dart';
@@ -215,6 +223,167 @@ final notificationPermissionProvider =
 });
 
 // ---------------------------------------------------------------------------
+// GitHub instant events
+// ---------------------------------------------------------------------------
+
+/// Shared HTTP client for the GitHub auth probe and the query client.
+final githubHttpClientProvider =
+    Provider<http.Client>((ref) => http.Client());
+
+/// GitHub identity/token client over the secret store and the shared HTTP
+/// client. Its `ensureToken` cache makes repeat probes free while the
+/// outcome stands.
+final githubAuthClientProvider = Provider<GithubAuthClient>((ref) =>
+    GithubAuthClient(
+      secretStore: ref.watch(secretStoreProvider),
+      client: ref.watch(githubHttpClientProvider),
+      clock: ref.watch(clockProvider),
+    ));
+
+/// Builds a [GithubQueryClient] for one poll: resolves the token and the
+/// login through [GithubAuthClient] first, because the query client's token
+/// provider and login are immutable constructor values. A factory (rather
+/// than a singleton client) is therefore the honest provider shape; tests
+/// override it with a fake client.
+final githubQueryClientProvider =
+    Provider<Future<GithubQueryClient> Function()>((ref) {
+  final auth = ref.watch(githubAuthClientProvider);
+  final secrets = ref.watch(secretStoreProvider);
+  final client = ref.watch(githubHttpClientProvider);
+  final clock = ref.watch(clockProvider);
+  return () async {
+    final outcome = await auth.ensureToken();
+    final token = await secrets.readGithubPat() ?? '';
+    final login = outcome.login ?? auth.login ?? '';
+    return GithubQueryClient(
+      client: client,
+      tokenProvider: () => token,
+      login: login,
+      clock: clock,
+    );
+  };
+});
+
+/// Persisted seen-set of delivered GitHub event IDs (file-backed impl).
+final githubSeenSetStoreProvider =
+    Provider<SeenSetStore>((ref) => FileSeenSetStore());
+
+/// Every GitHub event the instant channel has emitted, in order. Backs the
+/// stub sink on non-macOS platforms and the diagnostics seam everywhere.
+final githubDeliveryRecorderProvider =
+    Provider<GithubDeliveryRecorder>((ref) => GithubDeliveryRecorder());
+
+/// The sink the instant channel emits to. It must never throw: the channel
+/// marks an event seen before calling it, so a throwing sink would lose that
+/// event permanently.
+///
+///  * macOS: posts one immediate banner per event through
+///    [notificationGatewayProvider] (title = event title, body = repo, PR
+///    number and event-class label), fire-and-forget with errors logged;
+///  * elsewhere: the stub sink records deliveries into
+///    [githubDeliveryRecorderProvider] for diagnostics, until Task 10's
+///    Android poster (and later desktop posters) replace it.
+final githubEventSinkProvider = Provider<void Function(GhEvent)>((ref) {
+  final recorder = ref.watch(githubDeliveryRecorderProvider);
+  return (event) {
+    recorder.call(event);
+    if (!appIsMacOS) {
+      return;
+    }
+    final gateway = ref.read(notificationGatewayProvider);
+    if (gateway == null) {
+      return;
+    }
+    try {
+      unawaited(
+        gateway
+            .showTestNotification(
+              title: event.title.isEmpty
+                  ? '${event.repo} #${event.number}'
+                  : event.title,
+              body: '${event.repo} #${event.number} - '
+                  '${githubEventKindLabel(event.kind)}',
+            )
+            .then((_) {}, onError: (Object error) {
+          debugPrint('github notification failed: $error');
+        }),
+      );
+    } catch (error) {
+      debugPrint('github notification failed: $error');
+    }
+  };
+});
+
+/// The enabled GitHub event kinds for the instant channel.
+///
+/// TODO(Task 7): derive this from the four per-kind toggle fields on
+/// [SettingsExtras] once that task adds them. Until then every kind is
+/// enabled. The provider already watches [settingsExtrasProvider], so the
+/// toggle wiring later is a derivation change only, here.
+final githubEnabledKindsProvider = Provider<Set<GhEventKind>>((ref) {
+  ref.watch(settingsExtrasProvider);
+  return const {
+    GhEventKind.approval,
+    GhEventKind.failedCheck,
+    GhEventKind.comment,
+    GhEventKind.postMergeFailure,
+  };
+});
+
+/// The instant channel, rebuilt whenever the settings extras change (which
+/// is what a toggle change will do in Task 7): enabled kinds are snapshotted
+/// at construction. The seen-set store is shared across rebuilds, so a
+/// rebuilt channel never re-delivers an already-seen event.
+final githubInstantChannelProvider = Provider<GhInstantChannel>((ref) {
+  ref.watch(settingsExtrasProvider);
+  return GhInstantChannel(
+    store: ref.watch(githubSeenSetStoreProvider),
+    enabledKinds: ref.watch(githubEnabledKindsProvider),
+    onEvent: ref.watch(githubEventSinkProvider),
+  );
+});
+
+/// Jitter source for the GitHub poll gate, returning a value in [0, 1].
+/// Tests override it for exact 5-minute gates.
+final githubPollJitterProvider = Provider<double Function()>((ref) {
+  final random = math.Random();
+  return random.nextDouble;
+});
+
+/// The last GitHub poll outcome, recorded by the poller. Task 8 surfaces
+/// this in the UI; until then it is the diagnostics seam for poll failures.
+final githubPollStateProvider =
+    NotifierProvider<GithubPollStateNotifier, GithubPollState>(
+        GithubPollStateNotifier.new);
+
+/// Holds the latest [GithubPollState].
+class GithubPollStateNotifier extends Notifier<GithubPollState> {
+  @override
+  GithubPollState build() => const GithubPollState.idle();
+
+  /// Publishes a freshly recorded poll state.
+  void record(GithubPollState state) => this.state = state;
+}
+
+/// The GitHub poller. It depends only on stable seams (query factory, clock,
+/// jitter) plus per-cycle callbacks, so toggle-driven channel rebuilds do not
+/// reset its cadence gate or failure state: each cycle re-reads the current
+/// channel through [githubInstantChannelProvider].
+final githubPollerProvider = Provider<GithubPoller>((ref) {
+  final makeQueryClient = ref.watch(githubQueryClientProvider);
+  return GithubPoller(
+    fetchEvents: () async => (await makeQueryClient()).pollOnce(),
+    ingestEvents: (events) async {
+      await ref.read(githubInstantChannelProvider).ingest(events);
+    },
+    clock: ref.watch(clockProvider),
+    jitter: ref.watch(githubPollJitterProvider),
+    onState: (state) =>
+        ref.read(githubPollStateProvider.notifier).record(state),
+  );
+});
+
+// ---------------------------------------------------------------------------
 // Calendar sources
 // ---------------------------------------------------------------------------
 
@@ -366,6 +535,14 @@ class AgendaNotifier extends AsyncNotifier<AgendaViewState> {
   ) async {
     await _persistCursors(orchestrator, result);
     await _planEngine(result.occurrences);
+    // The GitHub poll rides this refresh cycle (and the heartbeat tick
+    // below); the poller's own 5-minute gate keeps it to one poll per
+    // cycle, and it never throws into the agenda path.
+    try {
+      unawaited(ref.read(githubPollerProvider).maybePoll());
+    } catch (error) {
+      debugPrint('github poll trigger failed: $error');
+    }
   }
 
   Future<void> _persistCursors(
@@ -848,6 +1025,13 @@ class HeartbeatNotifier extends Notifier<void> {
     final clock = ref.read(clockProvider);
     _timer = Timer.periodic(period, (_) {
       ref.read(alertEngineProvider).value?.onTick(clock());
+      // Piggyback on the heartbeat tick (1s while ringing, 30s while
+      // pending); the poller's 5-minute gate absorbs the fast ticks.
+      try {
+        unawaited(ref.read(githubPollerProvider).maybePoll());
+      } catch (error) {
+        debugPrint('github poll trigger failed: $error');
+      }
     });
   }
 }
