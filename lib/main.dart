@@ -43,7 +43,9 @@ class AttentionCopilotApp extends ConsumerWidget {
       // while an alert rings, the main window shows the acknowledgement-gated
       // ringing view instead of the route content.
       builder: (context, child) => AlertFailureSnackBarListener(
-        child: DesktopRingingHost(child: child),
+        child: GithubFailureSnackBarListener(
+          child: DesktopRingingHost(child: child),
+        ),
       ),
       home: const HomeRouter(),
       routes: {

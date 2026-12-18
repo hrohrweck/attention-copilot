@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../app/notifications/notification_gateway.dart';
 import '../data/storage/settings_extras.dart';
 import '../data/storage/settings_store.dart';
+import '../github/poller.dart';
 
 export '../data/storage/settings_extras.dart' show SettingsExtras;
 
@@ -32,6 +33,8 @@ class SettingsScreen extends StatefulWidget {
     this.onRequestNotifications,
     this.onOpenNotificationSettings,
     this.onSaveGithubPat,
+    this.githubPollState,
+    this.onPreviewGithub,
   });
 
   /// The persisted settings to render.
@@ -84,6 +87,16 @@ class SettingsScreen extends StatefulWidget {
   /// in the GitHub section. The token is a secret: this screen only reports
   /// the value the user just typed and never reads a stored one back.
   final ValueChanged<String>? onSaveGithubPat;
+
+  /// The latest GitHub poll outcome, rendered as the persistent status line
+  /// in the GitHub section. Null hides the line (direct presentational use
+  /// without a poller); the route passes the live provider state.
+  final GithubPollState? githubPollState;
+
+  /// Invoked when the user taps "Preview" in the GitHub section: one live
+  /// poll plus one synthetic event through the real channel, reported by
+  /// the wired handler. Disabled while null.
+  final VoidCallback? onPreviewGithub;
 
   /// Validates a complete lead-time list. Canonical order is longest lead
   /// time first, earliest alert last (the persisted default is `[10, 1]`):
@@ -155,6 +168,41 @@ class SettingsScreen extends StatefulWidget {
       return 'URL must start with http, https or webcal';
     }
     return null;
+  }
+
+  /// The persistent GitHub status line for one poll state: the outcome plus
+  /// the fix the user can apply right here (enter a new token, wait until
+  /// the resume time, or grant the missing scope on a new token). Pinned by
+  /// tests; the rate-limited line formats [GithubPollState.resumeAt] as
+  /// HH:MM from its own hour/minute fields.
+  static String githubStatusText(GithubPollState state) {
+    switch (state.status) {
+      case GithubPollStatus.idle:
+        return 'GitHub: not checked yet';
+      case GithubPollStatus.ok:
+        return 'Connected to GitHub';
+      case GithubPollStatus.rejected:
+        return 'Token rejected - enter a new token';
+      case GithubPollStatus.missingToken:
+        return 'No token saved - enter a token';
+      case GithubPollStatus.rateLimited:
+        final resumeAt = state.resumeAt;
+        if (resumeAt == null) {
+          return 'Rate limited - try again later';
+        }
+        final hours = resumeAt.hour.toString().padLeft(2, '0');
+        final minutes = resumeAt.minute.toString().padLeft(2, '0');
+        return 'Rate limited until $hours:$minutes';
+      case GithubPollStatus.scopeInsufficient:
+        final scopes = state.outcome?.missingScopes ?? const <String>[];
+        if (scopes.isEmpty) {
+          return 'Missing scope - create a token with read access';
+        }
+        return 'Missing scope ${scopes.join(', ')} - grant that access '
+            'on a new token';
+      case GithubPollStatus.failed:
+        return 'GitHub could not be reached - try again later';
+    }
   }
 
   @override
@@ -527,7 +575,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           onChanged: (v) => _emitExtras(
               _extras.copyWith(githubPostMergeFailureEnabled: v)),
         ),
+        _buildGithubStatus(),
         _buildGithubPatSection(),
+        _buildGithubPreview(),
         const Padding(
           padding: EdgeInsets.only(left: 16, bottom: 8),
           child: Text(
@@ -780,6 +830,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// The persistent GitHub status line: the last poll outcome and its fix,
+  /// in the error colour while the poller is not healthy. Hidden when no
+  /// poll state was supplied (presentational use without a poller).
+  Widget _buildGithubStatus() {
+    final state = widget.githubPollState;
+    if (state == null) {
+      return const SizedBox.shrink();
+    }
+    final scheme = Theme.of(context).colorScheme;
+    final isError = state.status != GithubPollStatus.idle &&
+        state.status != GithubPollStatus.ok;
+    return Padding(
+      padding: const EdgeInsets.only(left: 16, bottom: 8),
+      child: Text(
+        SettingsScreen.githubStatusText(state),
+        key: const Key('settings.githubStatus'),
+        style: TextStyle(color: isError ? scheme.error : scheme.onSurfaceVariant),
+      ),
+    );
+  }
+
+  /// The GitHub Preview button, mirroring the audio preview: it only
+  /// reports the tap; the live poll and synthetic event run in the wired
+  /// handler.
+  Widget _buildGithubPreview() {
+    return Align(
+      alignment: Alignment.centerRight,
+      child: OutlinedButton.icon(
+        key: const Key('settings.githubPreview'),
+        onPressed: widget.onPreviewGithub,
+        icon: const Icon(Icons.play_arrow),
+        label: const Text('Preview'),
       ),
     );
   }

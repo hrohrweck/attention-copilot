@@ -1373,6 +1373,60 @@ final testAlertRunnerProvider = Provider<Future<void> Function()>(
   (ref) => () => runTestAlertWithFeedback(ref),
 );
 
+/// The shared GitHub-preview entry point as a provider, mirroring
+/// [testAlertRunnerProvider] so the Settings button reaches the exact same
+/// code path as any non-widget caller.
+final githubPreviewRunnerProvider = Provider<Future<void> Function()>(
+  (ref) => () => runGithubPreviewWithFeedback(ref),
+);
+
+/// Runs the GitHub Preview: one live poll through the real query client and
+/// instant channel, then - when the approval toggle is on - ONE synthetic
+/// approval event straight through the sink, reported on the root messenger
+/// (mirroring [runTestAlertWithFeedback]).
+///
+/// The synthetic event deliberately bypasses
+/// [GhInstantChannel.ingest]: ingest would mark its id seen in the seen-set,
+/// and a preview must never consume a real delivery slot. Calling the sink
+/// directly emits the banner without touching the seen-set, while the
+/// toggle check above keeps the preview honest about filtering. A failed
+/// live poll reports its outcome message instead (a missing token asks the
+/// user to save one first) and sends no synthetic event.
+Future<void> runGithubPreviewWithFeedback(Ref ref) async {
+  final messenger = ref.read(scaffoldMessengerKeyProvider).currentState;
+  void show(String message) =>
+      messenger?.showSnackBar(SnackBar(content: Text(message)));
+
+  final List<GhEvent> live;
+  try {
+    live = await (await ref.read(githubQueryClientProvider)()).pollOnce();
+  } on GithubQueryException catch (error) {
+    show(error.outcome.status == GithubAuthStatus.missingToken
+        ? 'Save a token first'
+        : error.outcome.userMessage);
+    return;
+  }
+  await ref.read(githubInstantChannelProvider).ingest(live);
+
+  if (!ref.read(githubEnabledKindsProvider).contains(GhEventKind.approval)) {
+    show('Enable the Approval alerts toggle first');
+    return;
+  }
+
+  final now = ref.read(clockProvider)();
+  final synthetic = GhEvent(
+    id: 'preview:${now.millisecondsSinceEpoch}',
+    kind: GhEventKind.approval,
+    repo: 'owner/repo',
+    number: 0,
+    title: 'Preview: pull request approved',
+    url: 'https://github.com/owner/repo/pull/0',
+    triggeredAt: now.toUtc(),
+  );
+  ref.read(githubEventSinkProvider)(synthetic);
+  show('Preview sent');
+}
+
 /// Routes acknowledgement of the currently ringing alert to the only path
 /// that can end it: the test alert never entered the engine, so it stops at
 /// the surface directly; every real alert goes through the engine, the only
@@ -1821,6 +1875,7 @@ class SettingsRoute extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(settingsProvider);
     final extras = ref.watch(settingsExtrasProvider);
+    final githubPollState = ref.watch(githubPollStateProvider);
     final onboarding = ref.read(onboardingControllerProvider.notifier);
 
     return Scaffold(
@@ -1868,6 +1923,9 @@ class SettingsRoute extends ConsumerWidget {
                 unawaited(_openNotificationSettings(ref)),
             onSaveGithubPat: (pat) =>
                 unawaited(_saveGithubPat(context, ref, pat)),
+            githubPollState: githubPollState,
+            onPreviewGithub: () =>
+                unawaited(ref.read(githubPreviewRunnerProvider)()),
           ),
         ),
       ),
@@ -2151,6 +2209,64 @@ class _AlertFailureSnackBarListenerState
 
   @override
   Widget build(BuildContext context) => widget.child;
+}
+
+/// Surfaces NEW GitHub poll failures as SnackBars on the root messenger, so
+/// a rejected token or a missing scope is visible even when Settings is not
+/// open (the persistent per-source line lives in Settings). Mirrors
+/// [AlertFailureSnackBarListener]: mounted once at the app root.
+///
+/// Transitions only: the status is compared with the previous poll state,
+/// so a repeated failure in the same state never re-notifies, and `ok`,
+/// `idle`, `missingToken` and `rateLimited` never show a SnackBar here -
+/// the rate-limit pause is visible in Settings. Rejected and
+/// scope-insufficient failures carry an "Open Settings" action to the fix.
+class GithubFailureSnackBarListener extends ConsumerWidget {
+  const GithubFailureSnackBarListener({super.key, required this.child});
+
+  /// The app content.
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    ref.listen<GithubPollState>(githubPollStateProvider, (previous, next) {
+      if (previous?.status == next.status) {
+        return;
+      }
+      final message = switch (next.status) {
+        GithubPollStatus.rejected ||
+        GithubPollStatus.scopeInsufficient ||
+        GithubPollStatus.failed =>
+          next.outcome?.userMessage ??
+              'GitHub could not be reached. Try again later.',
+        _ => null,
+      };
+      if (message == null) {
+        return;
+      }
+      final opensSettings = next.status == GithubPollStatus.rejected ||
+          next.status == GithubPollStatus.scopeInsufficient;
+      ref.read(scaffoldMessengerKeyProvider).currentState?.showSnackBar(
+            SnackBar(
+              content: Text(message),
+              action: opensSettings
+                  ? SnackBarAction(
+                      label: 'Open Settings',
+                      onPressed: () {
+                        final navigator =
+                            ref.read(navigatorKeyProvider).currentState;
+                        if (navigator != null) {
+                          unawaited(
+                              navigator.pushNamed(SettingsRoute.path));
+                        }
+                      },
+                    )
+                  : null,
+            ),
+          );
+    });
+    return child;
+  }
 }
 
 // ---------------------------------------------------------------------------
