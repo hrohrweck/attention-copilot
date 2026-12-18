@@ -40,6 +40,7 @@ class SecretStore {
   static const String refreshTokenKey = 'oauth.refresh_token';
   static const String accessTokenKey = 'oauth.access_token';
   static const String icsBearerUrlKey = 'ics.bearer_url';
+  static const String githubPatKey = 'github.pat';
 
   final SecureKeyValueBackend _backend;
 
@@ -56,6 +57,13 @@ class SecretStore {
   Future<String?> readIcsBearerUrl() => _backend.read(icsBearerUrlKey);
 
   Future<void> saveIcsBearerUrl(String? value) => _store(icsBearerUrlKey, value);
+
+  /// The fine-grained GitHub personal access token: a secret like the OAuth
+  /// tokens above, stored securely and never logged. Not cleared by
+  /// [clearAuth] (which owns the OAuth entries only); pass `null` to remove.
+  Future<String?> readGithubPat() => _backend.read(githubPatKey);
+
+  Future<void> saveGithubPat(String? value) => _store(githubPatKey, value);
 
   Future<void> _store(String key, String? value) =>
       value == null ? _backend.delete(key) : _backend.write(key, value);
