@@ -202,6 +202,9 @@ class GithubAuthClient {
     final cached = _cached;
     if (cached != null &&
         _cachedForToken == token &&
+        // A transient network failure is never served from cache: the next
+        // call re-probes instead of pinning this session to "unreachable".
+        cached.status != GithubAuthStatus.failed &&
         (cached.status != GithubAuthStatus.rateLimited ||
             _rateLimitPending(cached))) {
       return cached;
