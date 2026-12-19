@@ -2098,9 +2098,14 @@ class SettingsRoute extends ConsumerWidget {
     try {
       await ref.read(secretStoreProvider).saveGithubPat(pat);
     } catch (error) {
+      debugPrint('saving the GitHub token failed: $error');
       if (!context.mounted) return;
+      final message = error is PlatformException
+          ? 'Could not save the token. macOS refused keychain access - '
+                'please update the app build and try again.'
+          : 'Could not save the token. Please try again.';
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not save GitHub token: $error')),
+        SnackBar(content: Text(message)),
       );
       return;
     }

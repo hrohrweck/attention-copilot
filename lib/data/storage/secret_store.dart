@@ -15,7 +15,16 @@ abstract interface class SecureKeyValueBackend {
 /// Credential Manager/Keystore on Android, DPAPI/libsecret on Windows/Linux).
 class FlutterSecureBackend implements SecureKeyValueBackend {
   FlutterSecureBackend([FlutterSecureStorage? storage])
-      : _storage = storage ?? const FlutterSecureStorage();
+      : _storage = storage ??
+            // The Data Protection Keychain requires the
+            // `keychain-access-groups` entitlement, which in turn requires a
+            // development certificate. This app is ad-hoc signed
+            // (`CODE_SIGN_IDENTITY = "-"`), so stay on the legacy keychain,
+            // which needs no entitlement. Revisit if the app ever gets a
+            // signing team.
+            const FlutterSecureStorage(
+              mOptions: MacOsOptions(usesDataProtectionKeychain: false),
+            );
 
   final FlutterSecureStorage _storage;
 
