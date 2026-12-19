@@ -886,6 +886,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             obscureText: true,
             decoration: const InputDecoration(
               labelText: 'GitHub personal access token',
+              helperText: 'Use a classic token with the notifications '
+                  'scope (add repo for private repositories). '
+                  'Fine-grained tokens cannot read notifications.',
               border: OutlineInputBorder(),
             ),
           ),

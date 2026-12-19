@@ -250,6 +250,31 @@ void main() {
       expect(outcome.userMessage, contains('contents:read'));
     });
 
+    test('403 fine-grained rejection names the classic-token remedy',
+        () async {
+      await secretStore.saveGithubPat(token);
+      final httpClient = FakeHttpClient([
+        http.Response(
+          jsonEncode({
+            'message':
+                'Resource not accessible by fine-grained personal '
+                'access token',
+            'documentation_url': 'https://docs.github.com/en/rest',
+          }),
+          403,
+        ),
+      ], clock.call);
+      final auth = makeClient(httpClient);
+
+      final outcome = await auth.resolveLogin();
+
+      expect(outcome.status, GithubAuthStatus.scopeInsufficient);
+      expect(outcome.missingScopes, [
+        'notifications (classic token required)',
+      ]);
+      expect(outcome.userMessage, contains('classic token required'));
+    });
+
     test('422 -> scopeInsufficient naming the scope from errors', () async {
       await secretStore.saveGithubPat(token);
       final httpClient = FakeHttpClient([

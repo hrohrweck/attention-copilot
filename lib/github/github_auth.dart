@@ -342,6 +342,14 @@ class GithubAuthClient {
     }
 
     if (statusCode == 403 || statusCode == 404 || statusCode == 422) {
+      // Fine-grained tokens cannot call some endpoints at all (notably
+      // /notifications, which requires a classic token) - no permission
+      // grant fixes that, so name the actual remedy instead of a scope.
+      if (body.toLowerCase().contains('fine-grained')) {
+        return GithubAuthOutcome.scopeInsufficient(
+          const ['notifications (classic token required)'],
+        );
+      }
       return GithubAuthOutcome.scopeInsufficient(
         _extractMissingScopes(body),
       );

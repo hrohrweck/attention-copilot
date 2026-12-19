@@ -692,6 +692,7 @@ void main() {
     final field = tester.widget<TextField>(
         find.byKey(const Key('settings.githubPatField')));
     expect(field.obscureText, isTrue);
+    expect(find.textContaining('classic token'), findsOneWidget);
 
     await tester.enterText(
         find.byKey(const Key('settings.githubPatField')), 'ghp_typed-token');
