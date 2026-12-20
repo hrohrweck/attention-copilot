@@ -110,6 +110,7 @@ class OnboardingWizard extends StatefulWidget {
     this.onAddIcsUrl,
     this.onRequestPermission,
     this.onOpenSettings,
+    this.onSkip,
     this.leadTimePresets = const [
       Duration.zero,
       Duration(minutes: 5),
@@ -141,6 +142,10 @@ class OnboardingWizard extends StatefulWidget {
   /// Fired with a source id whose permission was denied; the parent should
   /// direct the user to system settings.
   final ValueChanged<String>? onOpenSettings;
+
+  /// Fired when the user skips setup without configuring a source. When
+  /// null, no skip affordance is shown on the finish step.
+  final VoidCallback? onSkip;
 
   /// Default lead-time choices offered on step 2. `Duration.zero` renders as
   /// "At meeting time".
@@ -451,7 +456,8 @@ class _OnboardingWizardState extends State<OnboardingWizard> {
               ? '$configuredCount calendar '
                   '${configuredCount == 1 ? 'source is' : 'sources are'} '
                   'ready to go.'
-              : 'Connect at least one calendar source to continue.',
+              : 'Connect at least one calendar source to continue, or skip '
+                  'for now.',
         ),
         const SizedBox(height: 16),
         ElevatedButton(
@@ -459,6 +465,14 @@ class _OnboardingWizardState extends State<OnboardingWizard> {
           onPressed: _hasConfiguredSource ? widget.onFinish : null,
           child: const Text('Open agenda'),
         ),
+        if (widget.onSkip != null && !_hasConfiguredSource) ...[
+          const SizedBox(height: 8),
+          TextButton(
+            key: const Key('wizard-skip'),
+            onPressed: widget.onSkip,
+            child: const Text('Skip for now'),
+          ),
+        ],
       ],
     );
   }

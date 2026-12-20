@@ -164,6 +164,41 @@ void main() {
     expect(finished, 1);
   });
 
+  testWidgets('skip is available without a configured source',
+      (tester) async {
+    var skips = 0;
+    final wizard = OnboardingWizard(
+      key: UniqueKey(),
+      sources: const [
+        WizardCalendarSource(
+          id: 'a',
+          displayName: 'Source A',
+          status: WizardSourceStatus.notConfigured(),
+        ),
+      ],
+      onTestAlert: () async {},
+      onFinish: () {},
+      onSkip: () => skips++,
+    );
+
+    await tester.pumpWidget(_wrap(wizard));
+    await _goToLastStep(tester);
+
+    // Open agenda stays disabled, but Skip offers an enabled exit.
+    expect(
+      tester
+          .widget<ElevatedButton>(find.byKey(const Key('wizard-finish')))
+          .onPressed,
+      isNull,
+    );
+    final skipButton =
+        tester.widget<TextButton>(find.byKey(const Key('wizard-skip')));
+    expect(skipButton.onPressed, isNotNull);
+    await tester.tap(find.byKey(const Key('wizard-skip')));
+    await tester.pump();
+    expect(skips, 1);
+  });
+
   testWidgets('test-alert step invokes the injected onTestAlert',
       (tester) async {
     var alerts = 0;

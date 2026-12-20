@@ -22,6 +22,7 @@ class SettingsExtras {
     this.githubFailedCheckEnabled = false,
     this.githubCommentEnabled = false,
     this.githubPostMergeFailureEnabled = false,
+    this.wizardDismissed = false,
   });
 
   static const SettingsExtras defaults = SettingsExtras();
@@ -90,6 +91,11 @@ class SettingsExtras {
   /// Whether a post-merge Actions failure is delivered as a notification.
   final bool githubPostMergeFailureEnabled;
 
+  /// Whether the user dismissed the onboarding wizard without configuring a
+  /// source ("Skip for now"). Persisted so the home route stays on the
+  /// agenda instead of re-showing the wizard on every launch.
+  final bool wizardDismissed;
+
   static const Object _unset = Object();
 
   /// Parses persisted extras tolerantly. Missing or malformed fields use the
@@ -127,6 +133,8 @@ class SettingsExtras {
       githubPostMergeFailureEnabled: _readBool(
           json['githubPostMergeFailureEnabled'],
           defaults.githubPostMergeFailureEnabled),
+      wizardDismissed:
+          _readBool(json['wizardDismissed'], defaults.wizardDismissed),
     );
   }
 
@@ -147,6 +155,7 @@ class SettingsExtras {
         'githubFailedCheckEnabled': githubFailedCheckEnabled,
         'githubCommentEnabled': githubCommentEnabled,
         'githubPostMergeFailureEnabled': githubPostMergeFailureEnabled,
+        'wizardDismissed': wizardDismissed,
       };
 
   /// Returns a copy with the given fields replaced. Pass `icsUrl: null` to
@@ -167,6 +176,7 @@ class SettingsExtras {
     bool? githubFailedCheckEnabled,
     bool? githubCommentEnabled,
     bool? githubPostMergeFailureEnabled,
+    bool? wizardDismissed,
   }) {
     return SettingsExtras(
       repeatIntervalSeconds: repeatIntervalSeconds ?? this.repeatIntervalSeconds,
@@ -189,6 +199,7 @@ class SettingsExtras {
       githubCommentEnabled: githubCommentEnabled ?? this.githubCommentEnabled,
       githubPostMergeFailureEnabled: githubPostMergeFailureEnabled ??
           this.githubPostMergeFailureEnabled,
+      wizardDismissed: wizardDismissed ?? this.wizardDismissed,
     );
   }
 

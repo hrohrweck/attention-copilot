@@ -22,6 +22,7 @@ void _expectExtras(SettingsExtras actual, SettingsExtras expected) {
   expect(actual.githubCommentEnabled, expected.githubCommentEnabled);
   expect(actual.githubPostMergeFailureEnabled,
       expected.githubPostMergeFailureEnabled);
+  expect(actual.wizardDismissed, expected.wizardDismissed);
 }
 
 void main() {
@@ -132,6 +133,7 @@ void main() {
         githubFailedCheckEnabled: false,
         githubCommentEnabled: true,
         githubPostMergeFailureEnabled: false,
+        wizardDismissed: true,
       );
       final store = SettingsStore();
 

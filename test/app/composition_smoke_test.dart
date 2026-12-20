@@ -123,8 +123,8 @@ void main() {
   );
 
   testWidgets(
-    'boots to the onboarding wizard when no source is configured and '
-    'Settings is still reachable',
+    'boots to the onboarding wizard when no source is configured, hides '
+    'Settings until setup is skipped',
     (tester) async {
       final harness = SmokeHarness(anySourceConfigured: false);
       await pumpComposedApp(tester, harness);
@@ -136,7 +136,20 @@ void main() {
       // Nothing was scheduled for the engine (no occurrences, no triggers).
       expect(harness.scheduler.scheduled, isEmpty);
 
-      // Settings is reachable from the wizard home too.
+      // The floating Settings button is hidden during setup so it cannot
+      // cover the wizard navigation.
+      expect(find.byKey(HomeHost.settingsButtonKey), findsNothing);
+
+      // Skipping on the finish step dismisses the wizard onto the agenda.
+      for (var i = 0; i < 3; i++) {
+        await tester.tap(find.byKey(const Key('wizard-next')));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.byKey(const Key('wizard-skip')));
+      await tester.pumpAndSettle();
+      expect(find.byType(OnboardingWizard), findsNothing);
+
+      // Settings is reachable from the agenda home.
       await tester.tap(find.byKey(HomeHost.settingsButtonKey));
       await tester.pumpAndSettle();
       expect(find.byType(SettingsScreen), findsOneWidget);

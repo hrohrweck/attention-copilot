@@ -1732,10 +1732,18 @@ diagnostics.SourceDiagnostics _sourceDiagnostics(SourceStatus status) =>
 /// agenda and wizard screens own their app bars; the composition root owns
 /// the global navigation affordances).
 class HomeHost extends StatelessWidget {
-  const HomeHost({super.key, required this.child});
+  const HomeHost({
+    super.key,
+    required this.child,
+    this.showSettingsButton = true,
+  });
 
   /// The screen to host (agenda or onboarding wizard).
   final Widget child;
+
+  /// Whether to show the floating Settings button. Hidden while the
+  /// onboarding wizard is shown so it never covers the wizard navigation.
+  final bool showSettingsButton;
 
   /// Test/accessibility key of the Settings button.
   static const Key settingsButtonKey = ValueKey('app-settings-button');
@@ -1744,13 +1752,15 @@ class HomeHost extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       body: child,
-      floatingActionButton: FloatingActionButton(
-        key: settingsButtonKey,
-        tooltip: 'Settings',
-        onPressed: () =>
-            Navigator.of(context).pushNamed(SettingsRoute.path),
-        child: const Icon(Icons.settings_outlined),
-      ),
+      floatingActionButton: showSettingsButton
+          ? FloatingActionButton(
+              key: settingsButtonKey,
+              tooltip: 'Settings',
+              onPressed: () =>
+                  Navigator.of(context).pushNamed(SettingsRoute.path),
+              child: const Icon(Icons.settings_outlined),
+            )
+          : null,
     );
   }
 }
@@ -1766,6 +1776,7 @@ class HomeRouter extends ConsumerWidget {
     final agenda = ref.watch(agendaStateProvider);
     final settings = ref.watch(settingsProvider);
     final timezone = ref.watch(localTimezoneProvider);
+    final extras = ref.watch(settingsExtrasProvider);
 
     final registryReady = registry.value;
     final settingsReady = settings.value;
@@ -1778,9 +1789,11 @@ class HomeRouter extends ConsumerWidget {
       );
     }
 
-    if (registryReady.enabledSources.isEmpty) {
+    if (registryReady.enabledSources.isEmpty &&
+        !(extras.value ?? SettingsExtras.defaults).wizardDismissed) {
       final wizardSources = ref.watch(wizardSourcesProvider);
       return HomeHost(
+        showSettingsButton: false,
         child: wizardSources.when(
           loading: () => const Center(child: CircularProgressIndicator()),
           error: (error, _) => Center(child: Text('Failed to load sources: $error')),
@@ -1843,6 +1856,15 @@ class HomeRouter extends ConsumerWidget {
       sources: sources,
       onTestAlert: () => ref.read(testAlertRunnerProvider)(),
       onFinish: () => ref.read(onboardingControllerProvider.notifier).finish(),
+      onSkip: () {
+        final current =
+            ref.read(settingsExtrasProvider).value ?? SettingsExtras.defaults;
+        unawaited(
+          ref.read(settingsExtrasProvider.notifier).save(
+            current.copyWith(wizardDismissed: true),
+          ),
+        );
+      },
       onConnectGoogle: (clientId) => unawaited(
         ref.read(onboardingControllerProvider.notifier).connectGoogle(clientId),
       ),
